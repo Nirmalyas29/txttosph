@@ -32,6 +32,27 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
 
 JOBS = {}  # In-memory job tracker (swap with Upstash Redis when scaling)
+MAX_RETAINED_JOBS = 10
+
+
+def _prune_old_jobs():
+    """Keep disk and RAM bounded on Render by removing the oldest finished jobs."""
+    finished = [
+        jid for jid, j in JOBS.items()
+        if j.get("status") in ("completed", "failed")
+    ]
+    while len(finished) > MAX_RETAINED_JOBS:
+        oldest = finished.pop(0)
+        job = JOBS.pop(oldest, None)
+        if not job:
+            continue
+        for key in ("file", "srt_file"):
+            p = job.get(key)
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 OUTPUT_DIR = tempfile.mkdtemp(prefix="audiostory_")
 SFX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")
 SFX_CACHE_DIR = os.path.join(OUTPUT_DIR, "sfx_cache")
@@ -328,7 +349,7 @@ def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: st
 
     lang_name = LANG_NAMES.get(target_lang, target_lang)
     preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
-    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
+    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
@@ -461,7 +482,7 @@ def analyze_chunk_for_reel(
     if not GEMINI_API_KEY:
         return result
 
-    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
+    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
@@ -801,7 +822,7 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
         z, x, y = f"1+{zmax}*{ease}", cx, "(ih-ih/zoom)*0.3"
 
     vf = (
-        "scale=2160:3840:force_original_aspect_ratio=increase:flags=lanczos,crop=2160:3840,"
+        "scale=1440:2560:force_original_aspect_ratio=increase:flags=lanczos,crop=1440:2560,"
         "unsharp=5:5:0.5:5:5:0.0,"
         f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=720x1280:fps={fps},"
         "eq=saturation=1.12:contrast=1.04,format=yuv420p"
@@ -1137,6 +1158,8 @@ def process_job(
                     os.remove(p)
             if os.path.exists(out_ass):
                 os.remove(out_ass)
+            if os.path.exists(out_mp3):
+                os.remove(out_mp3)
             JOBS[job_id]["file"] = out_mp4
         else:
             JOBS[job_id]["file"] = out_mp3
@@ -1145,6 +1168,13 @@ def process_job(
     except Exception as e:
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["error"] = str(e)
+    finally:
+        for src_path in (book_path, bgm_path):
+            if src_path and os.path.exists(src_path):
+                try:
+                    os.remove(src_path)
+                except OSError:
+                    pass
 
 
 @app.post("/api/create-job")
@@ -1152,6 +1182,7 @@ async def create_job(
     background_tasks: BackgroundTasks,
     book: UploadFile = File(...),
     bgm: UploadFile = File(...),
+    source_lang: str = Form("sa"),
     target_lang: str = Form("hi"),
     voice: str = Form("Amit"),
     mode: str = Form("already_translated"),
@@ -1167,6 +1198,7 @@ async def create_job(
     if x_passcode != TEAM_PASSCODE:
         raise HTTPException(status_code=401, detail="Invalid team passcode")
 
+    _prune_old_jobs()
     job_id = str(uuid.uuid4())[:8]
     book_path = os.path.join(OUTPUT_DIR, f"{job_id}_{book.filename}")
     bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
