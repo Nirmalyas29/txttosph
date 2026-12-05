@@ -35,7 +35,7 @@ def extract_text(file_path: str, filename: str) -> str:
     if ext == ".json":
         with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        # If Gita-style corpus with "verses", extract sanskrit + hindi cleanly
+        # If Gita-style corpus with "verses", extract sanskrit + hindi with a break marker
         if isinstance(data, dict) and "verses" in data:
             lines = []
             for v in data["verses"]:
@@ -43,7 +43,7 @@ def extract_text(file_path: str, filename: str) -> str:
                     lines.append(v["sanskrit"])
                 if v.get("hindi"):
                     lines.append(v["hindi"])
-            return "\n".join(lines)
+            return "\n||BREAK||\n".join(lines)
 
         # Generic JSON string extractor
         def walk(obj):
@@ -79,22 +79,24 @@ def extract_text(file_path: str, filename: str) -> str:
 
 
 def chunk_text(text: str, max_chars: int = 220):
-    segments = re.split(r'(?<=[।॥.?!])\s+|\n+', text)
-    chunks, cur = [], ""
-    for seg in segments:
-        seg = seg.strip()
-        if not seg:
-            continue
-        if len(cur) + len(seg) + 1 <= max_chars:
-            cur = f"{cur} {seg}".strip()
-        else:
-            if cur:
-                chunks.append(cur)
-            cur = seg[:max_chars]
-    if cur:
-        chunks.append(cur)
+    blocks = text.split("||BREAK||")
+    chunks = []
+    for block in blocks:
+        segments = re.split(r'(?<=[।॥.?!])\s+|\n+', block)
+        cur = ""
+        for seg in segments:
+            seg = seg.strip()
+            if not seg:
+                continue
+            if len(cur) + len(seg) + 1 <= max_chars:
+                cur = f"{cur} {seg}".strip()
+            else:
+                if cur:
+                    chunks.append(cur)
+                cur = seg[:max_chars]
+        if cur:
+            chunks.append(cur)
     return chunks
-
 
 def process_job(
     job_id: str,
