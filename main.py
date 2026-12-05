@@ -168,10 +168,37 @@ REAL_SFX_GUIDE = {
     "yeah_boy": "win, success, celebration, payoff, a big achievement or a call-to-action high",
 }
 SFX_EXTS = (".mp3", ".wav", ".ogg", ".m4a")
-SFX_MIN_GAP_MS = 6000       # never fire two effects closer than this on the timeline
+SFX_MIN_GAP_MS = 3000       # never fire two effects closer than this on the timeline
 SFX_TARGET_DBFS = -19.0     # every effect is levelled to this mean loudness
 OUTRO_LAUGH_DBFS = -17.0
 _SFX_FILE_CACHE = {}
+
+
+EMOTIONS = [
+    "neutral", "happy", "excited", "angry", "sad", "surprised",
+    "sarcastic", "scared", "whisper", "laughing", "confused", "proud",
+]
+
+# Delivery shaping per emotion: speed multiplier, pitch shift (semitones), gain (dB), pause multiplier.
+# Scaled by line intensity (1 subtle, 2 normal, 3 strong). Applied locally with ffmpeg, so it works with
+# any TTS voice and does not depend on the TTS API supporting styles.
+EMOTION_PROSODY = {
+    "neutral":   {"speed": 1.00, "pitch":  0.0, "gain":  0.0, "pause": 1.0},
+    "happy":     {"speed": 1.06, "pitch":  1.0, "gain":  1.0, "pause": 0.9},
+    "excited":   {"speed": 1.13, "pitch":  1.6, "gain":  2.5, "pause": 0.7},
+    "angry":     {"speed": 1.08, "pitch": -0.6, "gain":  3.5, "pause": 0.8},
+    "sad":       {"speed": 0.88, "pitch": -1.8, "gain": -3.0, "pause": 1.5},
+    "surprised": {"speed": 1.05, "pitch":  2.6, "gain":  1.5, "pause": 1.1},
+    "sarcastic": {"speed": 0.93, "pitch": -0.8, "gain":  0.0, "pause": 1.3},
+    "scared":    {"speed": 1.12, "pitch":  1.6, "gain": -1.0, "pause": 0.8},
+    "whisper":   {"speed": 0.94, "pitch":  0.0, "gain": -8.0, "pause": 1.2},
+    "laughing":  {"speed": 1.06, "pitch":  1.2, "gain":  1.0, "pause": 0.9},
+    "confused":  {"speed": 0.94, "pitch":  1.0, "gain": -1.0, "pause": 1.2},
+    "proud":     {"speed": 0.97, "pitch": -0.4, "gain":  1.5, "pause": 1.1},
+}
+SPEAKER_B_PITCH_ST = 3.0   # applied to speaker B only when both speakers end up on the same voice
+DIALOGUE_BASE_PAUSE_MS = 450
+DIALOGUE_PREVIEW_LINES = 6
 
 
 def find_sfx_file(name: str):
@@ -321,6 +348,209 @@ def chunk_text(text: str, max_chars: int = 220):
     return chunks
 
 
+_LABEL_RE = re.compile(r"^\s*[\(\[]?([^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24}(?:\s[^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24})?)[\)\]]?\s*[:\uff1a]\s+(?=\S)")
+
+
+def split_utterances(text: str, max_chars: int = 220) -> list:
+    """One entry per spoken line. Unlike chunk_text this never merges across line breaks, so two
+    people's lines are never glued into a single voice."""
+    out = []
+    for raw_line in text.replace("||BREAK||", "\n").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line) <= max_chars:
+            out.append(line)
+            continue
+        out.extend(chunk_text(line, max_chars=max_chars))
+    return out
+
+
+def detect_speaker_labels(lines: list):
+    """Returns (stripped_lines, speakers) when the script is written as 'Name: line'.
+    Needs a label on at least half the lines and at least two different names, else (lines, None)."""
+    labels = []
+    for ln in lines:
+        m = _LABEL_RE.match(ln)
+        labels.append(m.group(1).strip().lower() if m else None)
+    found = [l for l in labels if l]
+    if len(found) * 2 < len(lines) or len(set(found)) < 2:
+        return lines, None
+    order = {}
+    stripped, speakers, last = [], [], "A"
+    for ln, lab in zip(lines, labels):
+        if lab:
+            if lab not in order:
+                order[lab] = "AB"[len(order) % 2]
+            last = order[lab]
+            ln = _LABEL_RE.sub("", ln, count=1)
+        stripped.append(ln)
+        speakers.append(last)
+    return stripped, speakers
+
+
+def heuristic_emotion(text: str):
+    """Cheap fallback when no Gemini key is configured: read emotion from punctuation."""
+    t = text.strip()
+    if "?!" in t or "!?" in t:
+        return "surprised", 2
+    if t.endswith("!") or "!" in t:
+        return "excited", 2
+    if "?" in t:
+        return "confused", 1
+    if t.endswith("...") or t.endswith("\u2026"):
+        return "sad", 1
+    return "neutral", 2
+
+
+def direct_script(client, lines: list, target_lang: str, tone_key: str, dialogue: bool,
+                  enable_sfx: bool, fixed_speakers=None) -> list:
+    """
+    One 'director' pass over the WHOLE script (so every decision sees the full story):
+    per line -> speaker (A/B), emotion, intensity (1-3) and an optional sound effect.
+    Always returns len(lines) dicts, falling back to punctuation heuristics if Gemini is unavailable.
+    """
+    n = len(lines)
+    plan = []
+    for i, ln in enumerate(lines):
+        emo, inten = heuristic_emotion(ln)
+        spk = fixed_speakers[i] if fixed_speakers else ("AB"[i % 2] if dialogue else "A")
+        plan.append({"speaker": spk, "emotion": emo, "intensity": inten, "sfx": "none"})
+    if not GEMINI_API_KEY or n == 0:
+        return plan
+
+    lang_name = LANG_NAMES.get(target_lang, target_lang)
+    preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
+    real = available_real_sfx()
+    allowed_sfx = set(real) if real else set(VALID_SFX_CUES)
+    allowed_sfx.discard("laugh")
+    allowed_sfx.discard("none")
+
+    if not enable_sfx:
+        sfx_rule = '"sfx" must always be "none".'
+    elif real:
+        guide = "; ".join(f'"{k}" = {v}' for k, v in real.items())
+        sfx_rule = (
+            f'"sfx" is a sound effect played right AFTER that line. Allowed: {guide}, or "none". '
+            f'Use them where the moment genuinely fits; across the whole script aim to use EACH available effect at '
+            f'least once if it fits anywhere, roughly one effect per 3-5 lines at most. Never the same effect twice in a row, '
+            f'never on line 1 or on the last line. Never use "laugh" (added automatically at the end).'
+        )
+    else:
+        sfx_rule = (
+            f'"sfx" is a sound effect played right AFTER that line, from {sorted(allowed_sfx)} or "none". '
+            f'Use sparingly (about one per 4 lines), never on line 1 or the last line, never the same one twice in a row.'
+        )
+
+    speaker_rule = (
+        '"speaker" is "A" or "B": two people are talking. Keep each character on the same letter for the whole script. '
+        'Use names, quotation marks, dashes and who-is-replying logic to decide. Narration or description lines go to "A". '
+        'Normally the two people alternate when it is a back-and-forth.'
+        if dialogue and not fixed_speakers
+        else '"speaker" must be "A" for every line.' if not dialogue
+        else '"speaker" is already decided; copy it from the input.'
+    )
+
+    window = 40
+    context_n = 3
+    for start in range(0, n, window):
+        end = min(n, start + window)
+        numbered = "\n".join(
+            f'{i + 1}. [{fixed_speakers[i]}] {lines[i]}' if fixed_speakers else f'{i + 1}. {lines[i]}'
+            for i in range(start, end)
+        )
+        ctx = ""
+        if start > 0:
+            prev = "\n".join(f'{i + 1}. {lines[i]}' for i in range(max(0, start - context_n), start))
+            ctx = f'Earlier lines (context only, do not output them):\n{prev}\n\n'
+        prompt = (
+            f'You are the director of a {preset["label"]} Reel{" with two people really talking" if dialogue else ""}. '
+            f'Below are numbered lines of a {lang_name} script. For EVERY numbered line, decide how it should be performed, '
+            f'judging the emotion from the situation in the whole story and not just from the words.\n'
+            f'Return ONLY a JSON array with exactly {end - start} objects, in order, each: '
+            f'{{"i": <line number>, "speaker": "A"|"B", "emotion": one of {EMOTIONS}, "intensity": 1|2|3, "sfx": <effect or "none">}}.\n'
+            f'- {speaker_rule}\n'
+            f'- "intensity": 1 subtle, 2 normal, 3 very strong. Vary it; a real conversation is not all the same level.\n'
+            f'- {sfx_rule}\n\n{ctx}Lines:\n{numbered}'
+        )
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+        headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
+        for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                res = client.post(url, headers=headers, json=payload, timeout=60.0)
+                if res.status_code != 200:
+                    continue
+                raw = res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
+                arr = json.loads(raw)
+                if not isinstance(arr, list):
+                    continue
+                for pos, item in enumerate(arr):
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        idx = int(item.get("i")) - 1
+                    except (TypeError, ValueError):
+                        idx = start + pos
+                    if not (start <= idx < end):
+                        idx = start + pos
+                    if not (start <= idx < end):
+                        continue
+                    emo = str(item.get("emotion", "")).strip().lower()
+                    if emo in EMOTION_PROSODY:
+                        plan[idx]["emotion"] = emo
+                    try:
+                        plan[idx]["intensity"] = max(1, min(3, int(item.get("intensity", 2))))
+                    except (TypeError, ValueError):
+                        pass
+                    if dialogue and not fixed_speakers:
+                        spk = str(item.get("speaker", "")).strip().upper()
+                        if spk in ("A", "B"):
+                            plan[idx]["speaker"] = spk
+                    cue = str(item.get("sfx", "none")).strip().lower()
+                    if enable_sfx and cue in allowed_sfx:
+                        plan[idx]["sfx"] = cue
+                break
+            except Exception:
+                continue
+    return plan
+
+
+def apply_prosody(seg: AudioSegment, emotion: str, intensity: int, extra_pitch_st: float = 0.0) -> AudioSegment:
+    """Shapes one spoken line (speed / pitch / loudness) to its emotion. Falls back to the untouched line on any error."""
+    prof = EMOTION_PROSODY.get(emotion, EMOTION_PROSODY["neutral"])
+    k = {1: 0.6, 2: 1.0, 3: 1.4}.get(intensity, 1.0)
+    speed = max(0.8, min(1.25, 1.0 + (prof["speed"] - 1.0) * k))
+    st = max(-4.0, min(4.0, prof["pitch"] * k + extra_pitch_st))
+    gain = prof["gain"] * k
+    if abs(speed - 1.0) < 0.01 and abs(st) < 0.05:
+        return seg.apply_gain(gain) if gain else seg
+    in_path = os.path.join(OUTPUT_DIR, f"pros_{uuid.uuid4().hex[:8]}_in.wav")
+    out_path = os.path.join(OUTPUT_DIR, f"pros_{uuid.uuid4().hex[:8]}_out.wav")
+    try:
+        sr = seg.frame_rate
+        pitch_ratio = 2 ** (st / 12.0)
+        tempo = max(0.5, min(2.0, speed / pitch_ratio))
+        seg.export(in_path, format="wav")
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", in_path, "-af",
+             f"asetrate={int(sr * pitch_ratio)},aresample={sr},atempo={tempo:.4f}", "-ar", str(sr), "-ac", "1", out_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+        )
+        shaped = AudioSegment.from_wav(out_path)
+        return shaped.apply_gain(gain) if gain else shaped
+    except Exception:
+        return seg.apply_gain(gain) if gain else seg
+    finally:
+        for pth in (in_path, out_path):
+            if os.path.exists(pth):
+                try:
+                    os.remove(pth)
+                except OSError:
+                    pass
+
+
 def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: str, tone_key: str) -> str:
     """Translates any source language into natural, spoken target language matching the chosen Reel tone."""
     if not GEMINI_API_KEY:
@@ -433,6 +663,7 @@ def analyze_chunk_for_reel(
     num_scenes: int,
     want_video: bool,
     enable_sfx: bool,
+    two_people: bool = False,
 ) -> dict:
     """
     Single Gemini call per chunk that returns:
@@ -492,6 +723,7 @@ def analyze_chunk_for_reel(
         f'(tone: "{preset["label"]}", theme: "{visual_style}") acting out this narration across {num_scenes} sequential shots '
         f'(e.g., medium shot then expressive close-up reaction). Cute 2D flat-vector Indian cartoon characters, bold black outlines, '
         f'clear expressions, colorful simple background, 20-35 words each, strictly NO photorealism, NO 3D, NO text/letters.'
+        + (' Two distinct cartoon characters are having a conversation in every shot; show the one speaking this line mid-speech and the other reacting.' if two_people else '')
         if want_video
         else 'Set "scene_prompts" to [].'
     )
@@ -955,6 +1187,8 @@ def process_job(
     reel_tone: str = "comedy",
     enable_sfx: bool = True,
     burn_subtitles: bool = True,
+    dialogue: bool = False,
+    voice2: str = "",
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -965,9 +1199,12 @@ def process_job(
 
         JOBS[job_id]["status"] = "extracting"
         raw_text, already_in_target = extract_text(book_path, book_name, target_lang)
-        chunks = chunk_text(raw_text)
+        chunks = split_utterances(raw_text) if dialogue else chunk_text(raw_text)
         if preview:
-            chunks = chunks[:3]
+            chunks = chunks[:DIALOGUE_PREVIEW_LINES if dialogue else 3]
+        fixed_speakers = None
+        if dialogue:
+            chunks, fixed_speakers = detect_speaker_labels(chunks)
 
         JOBS[job_id]["total"] = len(chunks)
         JOBS[job_id]["status"] = "processing"
@@ -991,19 +1228,31 @@ def process_job(
         sfx_events = []  # list of (position_ms, cue_name)
         sfx_counts = {}
         last_sfx_cue, last_sfx_pos = None, -10**9
-        max_per_cue = 2 if len(chunks) <= 12 else 3
+        max_per_cue = 2 if len(chunks) <= 12 else 3  # per effect
         last_idx = len(chunks) - 1
 
+        voice_b = voice2.strip() if (voice2 or "").strip() else voice
+        two_voices = dialogue and voice_b != voice
+
         with httpx.Client(timeout=60.0) as client:
+            # Director pass over the whole script: speaker, emotion and sound-effect plan per line
+            plan = direct_script(client, chunks, target_lang, tone_key, dialogue, use_sfx, fixed_speakers)
+
             for idx, chunk in enumerate(chunks):
                 JOBS[job_id]["current"] = idx + 1
                 text_to_speak = chunk
+                line_plan = plan[idx]
+                speaker = line_plan["speaker"]
+                line_voice = voice_b if (dialogue and speaker == "B") else voice
+                prof = EMOTION_PROSODY.get(line_plan["emotion"], EMOTION_PROSODY["neutral"])
+                pause_base = min(base_pause_ms, DIALOGUE_BASE_PAUSE_MS) if dialogue else base_pause_ms
+                line_pause_ms = int(pause_base * prof["pause"])
 
                 if mode == "translate" and not already_in_target:
                     text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers, tone_key)
 
                 # Narration via Bodhan Indic-Speak (clean lang-only instructions + retry)
-                wav_bytes = synthesize_bodhan_tts(client, text_to_speak, voice, target_lang, headers)
+                wav_bytes = synthesize_bodhan_tts(client, text_to_speak, line_voice, target_lang, headers)
 
                 wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_{idx}.wav")
                 with open(wav_path, "wb") as f:
@@ -1012,10 +1261,14 @@ def process_job(
                 seg = AudioSegment.from_wav(wav_path)
                 os.remove(wav_path)
 
+                # Shape the delivery to this line's emotion; give speaker B a distinct pitch if both share a voice
+                extra_pitch = SPEAKER_B_PITCH_ST if (dialogue and speaker == "B" and not two_voices) else 0.0
+                seg = apply_prosody(seg, line_plan["emotion"], line_plan["intensity"], extra_pitch)
+
                 seg_ms = len(seg)
                 num_scenes = 0
                 if output_format == "video":
-                    approx_sec = (seg_ms + base_pause_ms) / 1000.0
+                    approx_sec = (seg_ms + line_pause_ms) / 1000.0
                     num_scenes = max(1, min(3, int(round(approx_sec / preset["scene_cut_sec"]))))
                     if approx_sec >= 4.0 and num_scenes < 2:
                         num_scenes = 2
@@ -1029,7 +1282,8 @@ def process_job(
                     tone_key=tone_key,
                     num_scenes=num_scenes,
                     want_video=(output_format == "video"),
-                    enable_sfx=use_sfx,
+                    enable_sfx=False,  # sound effects are planned by the director pass
+                    two_people=dialogue,
                 )
 
                 # Record exact spoken start/end timestamps (offset by intro_ms for final audio)
@@ -1044,8 +1298,8 @@ def process_job(
                 # If an SFX cue triggers on this punchline, give it breathing room right after speech
                 # Placement rules: skip the hook (first line) and the last line (the outro laugh owns the ending),
                 # no back-to-back repeats, minimum spacing, and a cap per effect so it never feels spammy.
-                cue = analysis["sfx_cue"]
-                effective_pause_ms = base_pause_ms
+                cue = line_plan["sfx"] if use_sfx else "none"
+                effective_pause_ms = line_pause_ms
                 sfx_seg = None
                 if (
                     use_sfx and cue != "none"
@@ -1059,7 +1313,7 @@ def process_job(
                     sfx_events.append((chunk_end_ms + 80, cue))
                     sfx_counts[cue] = sfx_counts.get(cue, 0) + 1
                     last_sfx_cue, last_sfx_pos = cue, chunk_end_ms
-                    effective_pause_ms = max(base_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
+                    effective_pause_ms = max(line_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
 
                 full_narration += seg + AudioSegment.silent(duration=effective_pause_ms)
                 chunk_sec = (seg_ms + effective_pause_ms) / 1000.0
@@ -1162,6 +1416,8 @@ async def create_job(
     reel_tone: str = Form("comedy"),
     enable_sfx: bool = Form(True),
     burn_subtitles: bool = Form(True),
+    dialogue: bool = Form(False),
+    voice2: str = Form(""),
     x_passcode: str = Header(default=""),
 ):
     if x_passcode != TEAM_PASSCODE:
@@ -1193,6 +1449,8 @@ async def create_job(
         reel_tone,
         enable_sfx,
         burn_subtitles,
+        dialogue,
+        voice2,
     )
     return {"job_id": job_id}
 
