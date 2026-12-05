@@ -707,22 +707,24 @@ def write_srt_and_ass(entries: list, srt_path: str, ass_path: str):
 ScriptType: v4.00+
 PlayResX: 720
 PlayResY: 1280
-WrapStyle: 2
+WrapStyle: 0
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: ReelCap,DejaVu Sans,48,&H0000FFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,4,2,2,45,45,210,1
+Style: ReelCap,DejaVu Sans,54,&H0000FFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,5,2,2,40,40,210,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(ass_header)
+        # quick "pop" entrance: fade in while scaling 90% -> 106% -> 100%
+        POP = r"{\fad(50,40)\fscx90\fscy90\t(0,110,\fscx106\fscy106)\t(110,200,\fscx100\fscy100)}"
         for e in entries:
             safe_txt = e["text"].replace("{", "(").replace("}", ")").replace("\n", "\\N")
             f.write(
-                f"Dialogue: 0,{format_ass_time(e['start_ms'])},{format_ass_time(e['end_ms'])},ReelCap,,0,0,0,,{safe_txt}\n"
+                f"Dialogue: 0,{format_ass_time(e['start_ms'])},{format_ass_time(e['end_ms'])},ReelCap,,0,0,0,,{POP}{safe_txt}\n"
             )
 
 
@@ -754,55 +756,97 @@ def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: 
     raise RuntimeError("Pollinations returned an empty image")
 
 
-def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, output_clip: str):
-    """Renders a single HD 720x1280 animated 2D cartoon clip with lively zoom/pan motion."""
-    fps = 24
-    frames = max(int(round(duration * fps)), fps)
-    motion_type = clip_index % 4
+# Camera moves per tone: energetic for comedy/sales, slow and gentle for devotional.
+# "zoom" is the max extra zoom; "order" cycles through the 8 moves so no two neighbouring scenes feel alike.
+TONE_MOTION = {
+    "comedy":       {"zoom": 0.20, "order": [6, 0, 4, 2, 7, 3, 1, 5]},
+    "sales":        {"zoom": 0.18, "order": [6, 2, 0, 4, 3, 7, 1, 5]},
+    "motivational": {"zoom": 0.16, "order": [0, 7, 4, 6, 2, 1, 3, 5]},
+    "solo":         {"zoom": 0.14, "order": [0, 2, 7, 1, 3, 4, 5, 6]},
+    "devotional":   {"zoom": 0.09, "order": [0, 1, 5, 2, 3, 7]},
+}
 
-    if motion_type == 0:
-        zp = (
-            f"zoompan=z='min(zoom+0.0014,1.16)':"
-            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
-    elif motion_type == 1:
-        zp = (
-            f"zoompan=z='if(lte(on,1),1.16,max(1.001,zoom-0.0014))':"
-            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
-    elif motion_type == 2:
-        zp = (
-            f"zoompan=z='1.12':"
-            f"x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
-    else:
-        zp = (
-            f"zoompan=z='1.12':"
-            f"x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
+
+def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, output_clip: str, tone_key: str = "solo"):
+    """
+    Renders one HD 720x1280 animated clip with an eased (smooth start/stop) camera move.
+    The still is upscaled 3x first so zoompan has sub-pixel headroom; this removes the shaky,
+    pixel-stepping look of a low-res zoompan. Moves are picked per tone (see TONE_MOTION).
+    """
+    fps = 24
+    n = max(int(round(duration * fps)), fps)
+    cfg = TONE_MOTION.get(tone_key, TONE_MOTION["solo"])
+    move = cfg["order"][clip_index % len(cfg["order"])]
+    zmax = cfg["zoom"]
+    pan_z = 1 + max(0.12, zmax * 0.8)
+    ease = f"(1-cos(PI*on/{n}))/2"
+    cx = "iw/2-(iw/zoom/2)"
+    cy = "ih/2-(ih/zoom/2)"
+
+    if move == 0:    # slow push-in
+        z, x, y = f"1+{zmax}*{ease}", cx, cy
+    elif move == 1:  # pull-out reveal
+        z, x, y = f"1+{zmax}*(1-{ease})", cx, cy
+    elif move == 2:  # pan left to right
+        z, x, y = f"{pan_z:.3f}", f"(iw-iw/zoom)*{ease}", cy
+    elif move == 3:  # pan right to left
+        z, x, y = f"{pan_z:.3f}", f"(iw-iw/zoom)*(1-{ease})", cy
+    elif move == 4:  # diagonal drift while pushing in
+        z, x, y = f"1+{zmax}*{ease}", f"(iw-iw/zoom)*(0.35+0.4*{ease})", f"(ih-ih/zoom)*(0.7-0.4*{ease})"
+    elif move == 5:  # gentle tilt down
+        z, x, y = f"{pan_z:.3f}", cx, f"(ih-ih/zoom)*{ease}"
+    elif move == 6:  # punch-in: fast hit then slow settle (reaction beats)
+        z, x, y = f"1+{zmax}*(1-exp(-7*on/{n}))", cx, cy
+    else:            # push-in toward the upper third where cartoon faces usually are
+        z, x, y = f"1+{zmax}*{ease}", cx, "(ih-ih/zoom)*0.3"
 
     vf = (
-        f"scale=864:1536:force_original_aspect_ratio=increase,"
-        f"crop=864:1536,{zp},format=yuv420p"
+        "scale=2160:3840:force_original_aspect_ratio=increase:flags=lanczos,crop=2160:3840,"
+        "unsharp=5:5:0.5:5:5:0.0,"
+        f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=720x1280:fps={fps},"
+        "eq=saturation=1.12:contrast=1.04,format=yuv420p"
     )
-
     cmd = [
-        "ffmpeg", "-y",
-        "-i", img_path,
-        "-vf", vf,
+        "ffmpeg", "-y", "-i", img_path, "-vf", vf,
         "-t", f"{duration:.3f}",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "22",
-        "-threads", "1",
-        "-an",
-        output_clip,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-threads", "1", "-an", output_clip,
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade: float, out_path: str) -> int:
+    """
+    Cross-fades `inputs` in order. durs[i] is the visible length of input i excluding the trailing
+    `fade` overlap (every input except the last carries that extra tail). Returns the updated transition counter.
+    """
+    if len(inputs) == 1:
+        shutil.copyfile(inputs[0], out_path)
+        return counter
+    in_args = []
+    for p in inputs:
+        in_args.extend(["-i", p])
+    filters = []
+    offset = durs[0]
+    prev = "0:v"
+    for i in range(1, len(inputs)):
+        trans = transitions[counter % len(transitions)]
+        counter += 1
+        filters.append(
+            f"[{prev}][{i}:v]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[xf{i}]"
+        )
+        prev = f"xf{i}"
+        if i < len(inputs) - 1:
+            offset += durs[i]
+    filters.append(f"[{prev}]format=yuv420p[vout]")
+    subprocess.run([
+        "ffmpeg", "-y", *in_args,
+        "-filter_complex", ";".join(filters),
+        "-map", "[vout]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-threads", "1", "-an", out_path,
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return counter
 
 
 def build_reel_video(
@@ -813,118 +857,53 @@ def build_reel_video(
     job_id: str,
     transitions: list,
     ass_path: str | None = None,
+    tone_key: str = "solo",
 ):
     """
-    High-quality, low-RAM Reel pipeline:
-    1. Renders each HD 720x1280 cartoon scene sequentially with Ken Burns zoom/pan motion.
-    2. Applies tone-matched xfade transitions in RAM-safe batches of 3 clips.
-    3. Concatenates batches, muxes mastered audio + SFX + outro laugh, and burns synced Hinglish Reel captions.
+    Low-RAM Reel pipeline:
+    1. Renders each scene with an eased, tone-matched camera move (sequentially).
+    2. Cross-fades scenes in small batches, then cross-fades the batches together, so every
+       scene boundary uses the same tone-matched transition (no black dips between batches).
+    3. Muxes the mastered audio and burns the animated Hinglish captions.
     """
     fade = 0.55
     batch_size = 3
     temp_files = []
-    batch_paths = []
-    concat_file = os.path.join(OUTPUT_DIR, f"{job_id}_concat.txt")
+    batch_paths, batch_durs = [], []
+    stitched_video = os.path.join(OUTPUT_DIR, f"{job_id}_stitched.mp4")
     stitched_no_sub = os.path.join(OUTPUT_DIR, f"{job_id}_nosub.mp4")
 
     try:
-        total_scenes = len(image_paths)
-        transition_counter = 0
+        total = len(image_paths)
+        durs = [max(d, 1.6) for d in durations]
+        counter = 0
 
-        for b_start in range(0, total_scenes, batch_size):
-            b_imgs = image_paths[b_start:b_start + batch_size]
-            b_durs = durations[b_start:b_start + batch_size]
-            batch_clips = []
-
-            for local_i, (img, dur) in enumerate(zip(b_imgs, b_durs)):
-                global_i = b_start + local_i
-                is_last_in_batch = local_i == len(b_imgs) - 1
-                render_dur = max(dur, 1.6) + (fade if not is_last_in_batch else 0.0)
-                clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{global_i}.mp4")
-                render_ken_burns_clip(img, render_dur, global_i, clip_path)
-                batch_clips.append(clip_path)
+        for b_start in range(0, total, batch_size):
+            idxs = list(range(b_start, min(b_start + batch_size, total)))
+            clips = []
+            for gi in idxs:
+                # every clip except the very last one carries a tail for the cross-fade
+                render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
+                clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
+                render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key)
+                clips.append(clip_path)
                 temp_files.append(clip_path)
 
             batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
-            is_first_batch = b_start == 0
-            is_last_batch = (b_start + batch_size) >= total_scenes
-
-            if len(batch_clips) == 1:
-                if total_scenes > 1:
-                    single_dur = max(b_durs[0], 1.6)
-                    fades = []
-                    if not is_first_batch:
-                        fades.append("fade=t=in:st=0:d=0.3")
-                    if not is_last_batch:
-                        fades.append(f"fade=t=out:st={max(single_dur - 0.3, 0.5):.3f}:d=0.3")
-                    vf_str = ",".join(fades) if fades else "null"
-                    subprocess.run([
-                        "ffmpeg", "-y", "-i", batch_clips[0],
-                        "-vf", vf_str,
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                        "-threads", "1", "-an", batch_out,
-                    ], check=True)
-                else:
-                    shutil.copyfile(batch_clips[0], batch_out)
-            else:
-                inputs = []
-                for cp in batch_clips:
-                    inputs.extend(["-i", cp])
-
-                filters = []
-                offset = max(b_durs[0], 1.6)
-                prev = "0:v"
-                for local_i in range(1, len(batch_clips)):
-                    trans = transitions[transition_counter % len(transitions)]
-                    transition_counter += 1
-                    out_label = f"xf{local_i}"
-                    filters.append(
-                        f"[{prev}][{local_i}:v]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[{out_label}]"
-                    )
-                    prev = out_label
-                    if local_i < len(batch_clips) - 1:
-                        offset += max(b_durs[local_i], 1.6)
-
-                batch_total_dur = sum(max(d, 1.6) for d in b_durs)
-                boundary_fades = []
-                if not is_first_batch:
-                    boundary_fades.append("fade=t=in:st=0:d=0.3")
-                if not is_last_batch:
-                    boundary_fades.append(f"fade=t=out:st={max(batch_total_dur - 0.3, 0.5):.3f}:d=0.3")
-
-                if boundary_fades:
-                    filters.append(f"[{prev}]{','.join(boundary_fades)},format=yuv420p[vout]")
-                else:
-                    filters.append(f"[{prev}]format=yuv420p[vout]")
-
-                subprocess.run([
-                    "ffmpeg", "-y",
-                    *inputs,
-                    "-filter_complex", ";".join(filters),
-                    "-map", "[vout]",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                    "-threads", "1", "-an",
-                    batch_out,
-                ], check=True)
-
-            for cp in batch_clips:
+            counter = _xfade_chain(clips, [durs[i] for i in idxs], transitions, counter, fade, batch_out)
+            for cp in clips:
                 if os.path.exists(cp):
                     os.remove(cp)
-
             batch_paths.append(batch_out)
+            batch_durs.append(sum(durs[i] for i in idxs))
             temp_files.append(batch_out)
 
-        with open(concat_file, "w", encoding="utf-8") as f:
-            for bp in batch_paths:
-                f.write(f"file '{bp}'\n")
-        temp_files.append(concat_file)
-        temp_files.append(stitched_no_sub)
+        temp_files.extend([stitched_video, stitched_no_sub])
+        _xfade_chain(batch_paths, batch_durs, transitions, counter, fade, stitched_video)
 
         subprocess.run([
             "ffmpeg", "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", concat_file,
+            "-i", stitched_video,
             "-i", audio_path,
             "-c:v", "copy",
             "-c:a", "aac",
@@ -933,7 +912,7 @@ def build_reel_video(
             "-shortest",
             "-movflags", "+faststart",
             stitched_no_sub,
-        ], check=True)
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         # Burn styled Hinglish captions into the Reel video (safe fallback if libass/fonts missing)
         if ass_path and os.path.exists(ass_path):
@@ -944,13 +923,13 @@ def build_reel_video(
                     "-i", stitched_no_sub,
                     "-vf", f"ass={escaped_ass}",
                     "-c:v", "libx264",
-                    "-preset", "ultrafast",
-                    "-crf", "22",
+                    "-preset", "veryfast",
+                    "-crf", "20",
                     "-c:a", "copy",
                     "-threads", "1",
                     "-movflags", "+faststart",
                     output_mp4,
-                ], check=True)
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception:
                 shutil.copyfile(stitched_no_sub, output_mp4)
         else:
@@ -1151,6 +1130,7 @@ def process_job(
                 job_id=job_id,
                 transitions=preset["transitions"],
                 ass_path=out_ass if burn_subtitles else None,
+                tone_key=tone_key,
             )
             for p in image_paths:
                 if os.path.exists(p):
