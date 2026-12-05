@@ -21,6 +21,7 @@ app.add_middleware(
 
 BODHAN_API_KEY = os.getenv("BODHAN_API_KEY", "")
 TEAM_PASSCODE = os.getenv("TEAM_PASSCODE", "myteam123")
+BODHAN_TRANSLATE_KEY = os.getenv("BODHAN_TRANSLATE_KEY", "")
 JOBS = {}  # In-memory job tracker (swap with Upstash Redis when scaling)
 OUTPUT_DIR = tempfile.mkdtemp(prefix="audiostory_")
 
@@ -122,6 +123,10 @@ def process_job(
             "Authorization": f"Bearer {BODHAN_API_KEY}",
             "Content-Type": "application/json",
         }
+        translate_headers = {
+            "Authorization": f"Bearer {BODHAN_TRANSLATE_KEY or BODHAN_API_KEY}",
+            "Content-Type": "application/json",
+        }
 
         full_narration = AudioSegment.empty()
         pause = AudioSegment.silent(duration=1200)
@@ -135,13 +140,16 @@ def process_job(
                 if mode == "translate":
                     t_res = client.post(
                         "https://api.bodhan.ai/translate",
-                        headers=headers,
+                        headers=translate_headers,
                         json={"text": chunk, "target_language": target_lang},
                     )
                     t_res.raise_for_status()
                     t_data = t_res.json()
                     text_to_speak = (
-                        t_data.get("translated_text") or t_data.get("text") or chunk
+                        t_data.get("translation")
+                        or t_data.get("translated_text")
+                        or t_data.get("text")
+                        or chunk
                     )
 
                 # Narration via Bodhan Indic-Speak (returns 24kHz WAV)
