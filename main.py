@@ -3,7 +3,9 @@ import re
 import gc
 import json
 import uuid
+import random
 import shutil
+import difflib
 import tempfile
 import subprocess
 import urllib.parse
@@ -31,26 +33,104 @@ POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
 JOBS = {}  # In-memory job tracker (swap with Upstash Redis when scaling)
 OUTPUT_DIR = tempfile.mkdtemp(prefix="audiostory_")
 
+LANG_NAMES = {
+    "hi": "Hindi",
+    "bn": "Bengali",
+    "ta": "Tamil",
+    "te": "Telugu",
+    "mr": "Marathi",
+    "gu": "Gujarati",
+    "kn": "Kannada",
+    "ml": "Malayalam",
+    "pa": "Punjabi",
+    "or": "Odia",
+    "as": "Assamese",
+    "ur": "Urdu",
+    "en": "English",
+    "sa": "Sanskrit",
+}
+
+LANG_JSON_KEYS = {
+    "hi": ["hindi", "hi"],
+    "bn": ["bengali", "bangla", "bn"],
+    "ta": ["tamil", "ta"],
+    "te": ["telugu", "te"],
+    "mr": ["marathi", "mr"],
+    "gu": ["gujarati", "gu"],
+    "kn": ["kannada", "kn"],
+    "ml": ["malayalam", "ml"],
+    "pa": ["punjabi", "pa"],
+    "or": ["odia", "oriya", "or"],
+    "as": ["assamese", "as"],
+    "ur": ["urdu", "ur"],
+    "en": ["english", "en"],
+    "sa": ["sanskrit", "sa"],
+}
+
+XFADE_TRANSITIONS = [
+    "smoothleft",
+    "dissolve",
+    "slideup",
+    "wiperight",
+    "smoothright",
+    "fade",
+    "circleopen",
+    "wipeleft",
+]
+
 
 @app.get("/")
 def health_check():
     return {"status": "ok", "service": "Indic Book-to-AudioStory & Reel Backend"}
 
 
-def extract_text(file_path: str, filename: str) -> str:
+def extract_text(file_path: str, filename: str, target_lang: str = "hi"):
+    """
+    Extracts source text from .json, .txt, .pdf, or .epub.
+    Returns (text, already_in_target_lang).
+    For multi-language verse JSONs, extracts ONLY the target language if present,
+    otherwise extracts a single source field (never mixing Sanskrit + Hindi together).
+    """
     ext = os.path.splitext(filename)[1].lower()
     if ext == ".json":
         with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        # If Gita-style corpus with "verses", extract sanskrit + hindi with a break marker
+
         if isinstance(data, dict) and "verses" in data:
-            lines = []
-            for v in data["verses"]:
-                if v.get("sanskrit"):
-                    lines.append(v["sanskrit"])
-                if v.get("hindi"):
-                    lines.append(v["hindi"])
-            return "\n||BREAK||\n".join(lines)
+            verses = data["verses"]
+            target_keys = LANG_JSON_KEYS.get(target_lang, [target_lang])
+
+            # 1. If the JSON already contains the exact target language, extract ONLY that
+            target_lines = []
+            for v in verses:
+                if not isinstance(v, dict):
+                    continue
+                for k in target_keys:
+                    if v.get(k) and isinstance(v[k], str) and v[k].strip():
+                        target_lines.append(v[k].strip())
+                        break
+            if target_lines:
+                return "\n||BREAK||\n".join(target_lines), True
+
+            # 2. Otherwise, pick ONE source field per verse to translate into target_lang
+            source_lines = []
+            preferred_sources = ["hindi", "english", "sanskrit", "text", "content", "verse"]
+            for v in verses:
+                if not isinstance(v, dict):
+                    continue
+                picked = None
+                for k in preferred_sources:
+                    if v.get(k) and isinstance(v[k], str) and v[k].strip():
+                        picked = v[k].strip()
+                        break
+                if not picked:
+                    for val in v.values():
+                        if isinstance(val, str) and val.strip():
+                            picked = val.strip()
+                            break
+                if picked:
+                    source_lines.append(picked)
+            return "\n||BREAK||\n".join(source_lines), False
 
         # Generic JSON string extractor
         def walk(obj):
@@ -62,25 +142,28 @@ def extract_text(file_path: str, filename: str) -> str:
                 return [s for v in obj.values() for s in walk(v)]
             return []
 
-        return "\n".join(walk(data))
+        return "\n".join(walk(data)), False
     elif ext == ".txt":
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            return f.read()
+            return f.read(), False
     elif ext == ".pdf":
         import fitz
         doc = fitz.open(file_path)
         text = "\n".join(p.get_text("text") for p in doc)
         doc.close()
-        return text
+        return text, False
     elif ext == ".epub":
         import ebooklib
         from ebooklib import epub
         from bs4 import BeautifulSoup
         book = epub.read_epub(file_path)
-        return "\n".join(
-            BeautifulSoup(i.get_content(), "html.parser").get_text("\n")
-            for i in book.get_items()
-            if i.get_type() == ebooklib.ITEM_DOCUMENT
+        return (
+            "\n".join(
+                BeautifulSoup(i.get_content(), "html.parser").get_text("\n")
+                for i in book.get_items()
+                if i.get_type() == ebooklib.ITEM_DOCUMENT
+            ),
+            False,
         )
     raise ValueError("Unsupported format. Use .json, .txt, .pdf, or .epub")
 
@@ -106,13 +189,13 @@ def chunk_text(text: str, max_chars: int = 220):
     return chunks
 
 
-def generate_scene_prompt(client: httpx.Client, text_chunk: str, visual_style: str) -> str:
-    """Uses Gemini with automatic model fallback and safe error handling to write an English image prompt."""
-    fallback_prompt = f"{visual_style}, cinematic vertical 9:16 atmospheric scene, warm lighting, highly detailed, no text"
+def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: str) -> str:
+    """Translates any source language (including Sanskrit) into pure spoken target language via Gemini."""
     if not GEMINI_API_KEY:
-        return fallback_prompt
+        return ""
 
-    models = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    lang_name = LANG_NAMES.get(target_lang, target_lang)
+    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
@@ -121,9 +204,9 @@ def generate_scene_prompt(client: httpx.Client, text_chunk: str, visual_style: s
         "contents": [{
             "parts": [{
                 "text": (
-                    f"Convert this narration text into a single, vivid English image generation prompt "
-                    f"in the style of '{visual_style}'. Vertical 9:16 composition, cinematic lighting, "
-                    f"no text, no watermarks, no letters. Return ONLY the prompt (max 25 words).\n\n"
+                    f"Translate the following text accurately into natural, spoken {lang_name}. "
+                    f"Output ONLY the translated {lang_name} text in {lang_name} script. "
+                    f"Do NOT include the original source language, Sanskrit text, transliteration, quotes, or explanations.\n\n"
                     f"Text: {text_chunk}"
                 )
             }]
@@ -136,65 +219,315 @@ def generate_scene_prompt(client: httpx.Client, text_chunk: str, visual_style: s
             res = client.post(url, headers=headers, json=payload, timeout=30.0)
             if res.status_code == 200:
                 data = res.json()
-                return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                translated = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if translated:
+                    return translated
         except Exception:
             continue
 
-    return fallback_prompt
+    return ""
+
+
+def translate_chunk(client: httpx.Client, chunk: str, target_lang: str, translate_headers: dict) -> str:
+    """
+    Translates chunk into target_lang so ONLY the target language is narrated.
+    Uses Bodhan Indic-Translate first, and automatically falls back to Gemini if
+    Bodhan returns unchanged text (e.g., Devanagari Sanskrit -> Hindi) or errors out.
+    """
+    translated = ""
+    try:
+        t_res = client.post(
+            "https://api.bodhan.ai/v1/chat/completions",
+            headers=translate_headers,
+            json={
+                "model": "indic-translate",
+                "messages": [{"role": "user", "content": chunk}],
+                "target_language_code": target_lang,
+            },
+        )
+        t_res.raise_for_status()
+        t_data = t_res.json()
+        translated = (
+            t_data.get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+            .strip()
+        )
+    except Exception:
+        translated = ""
+
+    # Detect if Bodhan returned empty or left source text untranslated (common for Sanskrit -> Hindi)
+    similarity = difflib.SequenceMatcher(None, chunk.strip(), translated.strip()).ratio() if translated else 1.0
+    if not translated or similarity > 0.72:
+        gemini_translated = translate_with_gemini(client, chunk, target_lang)
+        if gemini_translated:
+            return gemini_translated
+
+    return translated or chunk
+
+
+def generate_scene_prompts(client: httpx.Client, text_chunk: str, visual_style: str, num_scenes: int = 2) -> list:
+    """
+    Uses Gemini to generate multiple distinct, high-detail cinematic English image prompts
+    for a single narration chunk so the Reel has rich visual pacing (every 3.5-5s).
+    """
+    quality_suffix = (
+        "vertical 9:16 composition, dramatic volumetric lighting, ultra detailed, "
+        "shallow depth of field, rich color grading, 8k photorealistic masterpiece, no text, no watermark"
+    )
+    fallback_angles = [
+        f"Wide establishing shot, {visual_style}, atmospheric divine scenery, {quality_suffix}",
+        f"Intimate cinematic close-up, {visual_style}, golden hour glow, expressive detail, {quality_suffix}",
+        f"Dramatic low-angle perspective, {visual_style}, ethereal light rays, {quality_suffix}",
+    ]
+    fallbacks = [fallback_angles[i % len(fallback_angles)] for i in range(num_scenes)]
+
+    if not GEMINI_API_KEY:
+        return fallbacks
+
+    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "contents": [{
+            "parts": [{
+                "text": (
+                    f"Create {num_scenes} distinct, vivid English image generation prompts in the style of '{visual_style}' "
+                    f"that visually tell the story of this narration text across {num_scenes} sequential shots "
+                    f"(e.g., establishing wide shot, then close-up or evolving action). "
+                    f"Each prompt should be 25-40 words, describe rich lighting, camera angle, mood, and textures, "
+                    f"vertical 9:16 composition, strictly no text, no letters, no watermarks. "
+                    f"Return ONLY a valid JSON array of {num_scenes} strings.\n\n"
+                    f"Narration: {text_chunk}"
+                )
+            }]
+        }]
+    }
+
+    for model in models:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            res = client.post(url, headers=headers, json=payload, timeout=30.0)
+            if res.status_code == 200:
+                data = res.json()
+                raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                # Strip markdown code fences if present
+                raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.MULTILINE).strip()
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    cleaned = [str(p).strip() for p in parsed if str(p).strip()]
+                    if cleaned:
+                        while len(cleaned) < num_scenes:
+                            cleaned.append(fallbacks[len(cleaned)])
+                        return [f"{p}, {quality_suffix}" for p in cleaned[:num_scenes]]
+        except Exception:
+            continue
+
+    return fallbacks
 
 
 def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str):
-    """Generates a 540x960 vertical image via Pollinations.ai (low RAM for Render free tier)."""
+    """Generates a sharp HD 720x1280 vertical image via Pollinations.ai with retry."""
     encoded = urllib.parse.quote(prompt)
-    url = f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=540&height=960&nologo=true"
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
-    res = client.get(url, headers=headers, timeout=90.0)
-    res.raise_for_status()
-    with open(output_path, "wb") as f:
-        f.write(res.content)
+
+    last_err = None
+    for attempt in range(2):
+        seed = random.randint(1000, 999999)
+        url = (
+            f"https://gen.pollinations.ai/image/{encoded}"
+            f"?model=flux&width=720&height=1280&nologo=true&enhance=true&seed={seed}"
+        )
+        try:
+            res = client.get(url, headers=headers, timeout=90.0)
+            res.raise_for_status()
+            if len(res.content) > 2000:
+                with open(output_path, "wb") as f:
+                    f.write(res.content)
+                return
+        except Exception as e:
+            last_err = e
+            continue
+
+    if last_err:
+        raise last_err
+    raise RuntimeError("Pollinations returned an empty image")
+
+
+def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, output_clip: str):
+    """
+    Renders a single HD 720x1280 animated clip with smooth Ken Burns zoom/pan motion.
+    Runs on one image at a time to keep RAM strictly low on Render's 512 MB free tier.
+    """
+    fps = 24
+    frames = max(int(round(duration * fps)), fps)
+    motion_type = clip_index % 4
+
+    if motion_type == 0:
+        # Smooth slow zoom-in toward center
+        zp = (
+            f"zoompan=z='min(zoom+0.0012,1.15)':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s=720x1280:fps={fps}"
+        )
+    elif motion_type == 1:
+        # Smooth slow zoom-out from center
+        zp = (
+            f"zoompan=z='if(lte(on,1),1.15,max(1.001,zoom-0.0012))':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s=720x1280:fps={fps}"
+        )
+    elif motion_type == 2:
+        # Gentle pan left-to-right with subtle zoom
+        zp = (
+            f"zoompan=z='1.12':"
+            f"x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s=720x1280:fps={fps}"
+        )
+    else:
+        # Gentle pan right-to-left with subtle zoom
+        zp = (
+            f"zoompan=z='1.12':"
+            f"x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s=720x1280:fps={fps}"
+        )
+
+    vf = (
+        f"scale=864:1536:force_original_aspect_ratio=increase,"
+        f"crop=864:1536,{zp},format=yuv420p"
+    )
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", img_path,
+        "-vf", vf,
+        "-t", f"{duration:.3f}",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-threads", "1",
+        "-an",
+        output_clip,
+    ]
+    subprocess.run(cmd, check=True)
 
 
 def build_reel_video(image_paths: list, durations: list, audio_path: str, output_mp4: str, job_id: str):
-    """Low-RAM FFmpeg pipeline: encodes each scene sequentially with smooth fades, then stitches with stream copy."""
-    clip_paths = []
+    """
+    High-quality, low-RAM Reel pipeline:
+    1. Renders each HD 720x1280 scene sequentially with Ken Burns zoom/pan motion.
+    2. Applies dynamic xfade transitions in RAM-safe batches of 3 clips (bounded ~140 MB peak RAM).
+    3. Concatenates batches with stream copy (-c:v copy) and muxes the mastered audio.
+    """
+    fade = 0.6
+    batch_size = 3
+    temp_files = []
+    batch_paths = []
     concat_file = os.path.join(OUTPUT_DIR, f"{job_id}_concat.txt")
-    fade_dur = 0.4
 
     try:
-        for i, (img, dur) in enumerate(zip(image_paths, durations)):
-            clip_dur = max(dur, 1.5)
-            fade_out_start = max(clip_dur - fade_dur, 0.5)
-            clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_clip_{i}.mp4")
+        total_scenes = len(image_paths)
+        transition_counter = 0
 
-            vf = (
-                f"scale=540:960:force_original_aspect_ratio=increase,"
-                f"crop=540:960,fps=15,"
-                f"fade=t=in:st=0:d={fade_dur},"
-                f"fade=t=out:st={fade_out_start:.2f}:d={fade_dur},"
-                f"format=yuv420p"
-            )
+        for b_start in range(0, total_scenes, batch_size):
+            b_imgs = image_paths[b_start:b_start + batch_size]
+            b_durs = durations[b_start:b_start + batch_size]
+            batch_clips = []
 
-            cmd = [
-                "ffmpeg", "-y",
-                "-loop", "1",
-                "-t", f"{clip_dur:.2f}",
-                "-i", img,
-                "-vf", vf,
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-crf", "28",
-                "-threads", "1",
-                "-an",
-                clip_path,
-            ]
-            subprocess.run(cmd, check=True)
-            clip_paths.append(clip_path)
+            # Step 1: Render each clip in this batch with Ken Burns motion
+            for local_i, (img, dur) in enumerate(zip(b_imgs, b_durs)):
+                global_i = b_start + local_i
+                is_last_in_batch = local_i == len(b_imgs) - 1
+                render_dur = max(dur, 1.8) + (fade if not is_last_in_batch else 0.0)
+                clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{global_i}.mp4")
+                render_ken_burns_clip(img, render_dur, global_i, clip_path)
+                batch_clips.append(clip_path)
+                temp_files.append(clip_path)
 
+            # Step 2: Stitch clips inside this batch with dynamic xfade transitions
+            batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
+            is_first_batch = b_start == 0
+            is_last_batch = (b_start + batch_size) >= total_scenes
+
+            if len(batch_clips) == 1:
+                # Single clip batch: just add subtle boundary fade if multiple batches exist
+                if total_scenes > 1:
+                    single_dur = max(b_durs[0], 1.8)
+                    fades = []
+                    if not is_first_batch:
+                        fades.append("fade=t=in:st=0:d=0.35")
+                    if not is_last_batch:
+                        fades.append(f"fade=t=out:st={max(single_dur - 0.35, 0.5):.3f}:d=0.35")
+                    vf_str = ",".join(fades) if fades else "null"
+                    subprocess.run([
+                        "ffmpeg", "-y", "-i", batch_clips[0],
+                        "-vf", vf_str,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                        "-threads", "1", "-an", batch_out,
+                    ], check=True)
+                else:
+                    shutil.copyfile(batch_clips[0], batch_out)
+            else:
+                inputs = []
+                for cp in batch_clips:
+                    inputs.extend(["-i", cp])
+
+                filters = []
+                offset = max(b_durs[0], 1.8)
+                prev = "0:v"
+                for local_i in range(1, len(batch_clips)):
+                    trans = XFADE_TRANSITIONS[transition_counter % len(XFADE_TRANSITIONS)]
+                    transition_counter += 1
+                    out_label = f"xf{local_i}"
+                    filters.append(
+                        f"[{prev}][{local_i}:v]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[{out_label}]"
+                    )
+                    prev = out_label
+                    if local_i < len(batch_clips) - 1:
+                        offset += max(b_durs[local_i], 1.8)
+
+                # Smooth fade between separate batches so there's never an abrupt cut
+                batch_total_dur = sum(max(d, 1.8) for d in b_durs)
+                boundary_fades = []
+                if not is_first_batch:
+                    boundary_fades.append("fade=t=in:st=0:d=0.35")
+                if not is_last_batch:
+                    boundary_fades.append(f"fade=t=out:st={max(batch_total_dur - 0.35, 0.5):.3f}:d=0.35")
+
+                if boundary_fades:
+                    filters.append(f"[{prev}]{','.join(boundary_fades)},format=yuv420p[vout]")
+                    map_label = "[vout]"
+                else:
+                    filters.append(f"[{prev}]format=yuv420p[vout]")
+                    map_label = "[vout]"
+
+                subprocess.run([
+                    "ffmpeg", "-y",
+                    *inputs,
+                    "-filter_complex", ";".join(filters),
+                    "-map", map_label,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                    "-threads", "1", "-an",
+                    batch_out,
+                ], check=True)
+
+            # Remove individual clips for this batch right away to keep disk clean
+            for cp in batch_clips:
+                if os.path.exists(cp):
+                    os.remove(cp)
+
+            batch_paths.append(batch_out)
+            temp_files.append(batch_out)
+
+        # Step 3: Concat batches with stream copy + mux mastered audio
         with open(concat_file, "w", encoding="utf-8") as f:
-            for cp in clip_paths:
-                f.write(f"file '{cp}'\n")
+            for bp in batch_paths:
+                f.write(f"file '{bp}'\n")
+        temp_files.append(concat_file)
 
-        stitch_cmd = [
+        subprocess.run([
             "ffmpeg", "-y",
             "-f", "concat",
             "-safe", "0",
@@ -202,19 +535,16 @@ def build_reel_video(image_paths: list, durations: list, audio_path: str, output
             "-i", audio_path,
             "-c:v", "copy",
             "-c:a", "aac",
-            "-b:a", "128k",
+            "-b:a", "192k",
             "-threads", "1",
             "-shortest",
             "-movflags", "+faststart",
             output_mp4,
-        ]
-        subprocess.run(stitch_cmd, check=True)
+        ], check=True)
     finally:
-        for cp in clip_paths:
-            if os.path.exists(cp):
-                os.remove(cp)
-        if os.path.exists(concat_file):
-            os.remove(concat_file)
+        for tf in temp_files:
+            if os.path.exists(tf):
+                os.remove(tf)
 
 
 def process_job(
@@ -232,7 +562,7 @@ def process_job(
 ):
     try:
         JOBS[job_id]["status"] = "extracting"
-        raw_text = extract_text(book_path, book_name)
+        raw_text, already_in_target = extract_text(book_path, book_name, target_lang)
         chunks = chunk_text(raw_text)
         if preview:
             chunks = chunks[:3]
@@ -251,32 +581,16 @@ def process_job(
         full_narration = AudioSegment.empty()
         pause = AudioSegment.silent(duration=1200)
         image_paths = []
-        chunk_durations = []
+        scene_durations = []
 
         with httpx.Client(timeout=60.0) as client:
             for idx, chunk in enumerate(chunks):
                 JOBS[job_id]["current"] = idx + 1
                 text_to_speak = chunk
 
-                # Optional Translation via Bodhan Indic-Translate
-                if mode == "translate":
-                    t_res = client.post(
-                        "https://api.bodhan.ai/v1/chat/completions",
-                        headers=translate_headers,
-                        json={
-                            "model": "indic-translate",
-                            "messages": [{"role": "user", "content": chunk}],
-                            "target_language_code": target_lang,
-                        },
-                    )
-                    t_res.raise_for_status()
-                    t_data = t_res.json()
-                    text_to_speak = (
-                        t_data.get("choices", [{}])[0]
-                        .get("message", {})
-                        .get("content", chunk)
-                        .strip()
-                    )
+                # Translate into target_lang unless already extracted in target_lang
+                if mode == "translate" and not already_in_target:
+                    text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers)
 
                 # Narration via Bodhan Indic-Speak (returns 24kHz WAV)
                 tts_res = client.post(
@@ -297,15 +611,25 @@ def process_job(
 
                 seg = AudioSegment.from_wav(wav_path)
                 full_narration += seg + pause
-                chunk_durations.append((len(seg) + len(pause)) / 1000.0)
+                chunk_sec = (len(seg) + len(pause)) / 1000.0
                 os.remove(wav_path)
 
-                # Auto-generate synced 9:16 scene image for Reel Video mode
+                # Auto-generate multiple synced HD 9:16 scenes per chunk for dynamic Reel pacing
                 if output_format == "video":
-                    scene_prompt = generate_scene_prompt(client, text_to_speak, visual_style)
-                    img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}.jpg")
-                    generate_pollinations_image(client, scene_prompt, img_path)
-                    image_paths.append(img_path)
+                    if chunk_sec >= 12.0:
+                        num_scenes = 3
+                    elif chunk_sec >= 4.0:
+                        num_scenes = 2
+                    else:
+                        num_scenes = 1
+
+                    prompts = generate_scene_prompts(client, text_to_speak, visual_style, num_scenes)
+                    per_scene_sec = chunk_sec / len(prompts)
+                    for s_idx, prompt in enumerate(prompts):
+                        img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}_{s_idx}.jpg")
+                        generate_pollinations_image(client, prompt, img_path)
+                        image_paths.append(img_path)
+                        scene_durations.append(per_scene_sec)
 
         JOBS[job_id]["status"] = "mixing"
         bgm = AudioSegment.from_file(bgm_path) + bgm_db
@@ -327,10 +651,10 @@ def process_job(
         if output_format == "video" and image_paths:
             JOBS[job_id]["status"] = "rendering_video"
             # Account for 2s BGM intro and 3s BGM outro
-            chunk_durations[0] += 2.0
-            chunk_durations[-1] += 3.0
+            scene_durations[0] += 2.0
+            scene_durations[-1] += 3.0
             out_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}.mp4")
-            build_reel_video(image_paths, chunk_durations, out_mp3, out_mp4, job_id)
+            build_reel_video(image_paths, scene_durations, out_mp3, out_mp4, job_id)
             for p in image_paths:
                 if os.path.exists(p):
                     os.remove(p)
