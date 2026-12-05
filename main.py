@@ -11,6 +11,8 @@ import tempfile
 import subprocess
 import urllib.parse
 import httpx
+from typing import Optional
+from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -97,9 +99,58 @@ CARTOON_BASE_STYLE = (
     "2D flat vector cartoon animation illustration, bold clean black ink outlines, "
     "vibrant flat cel-shaded colors, expressive cute Indian cartoon characters with "
     "clean stylized faces and rosy cheeks, relatable everyday Indian background, "
-    "modern Instagram animated comic reel style, vertical 9:16 composition, "
+    "modern Instagram animated comic reel style, "
     "strictly no text, no speech bubbles, no letters, no watermark, not 3D, not photorealistic"
 )
+
+ASPECT_RATIOS = {
+    "9:16": {"w": 720, "h": 1280, "up_w": 1440, "up_h": 2560, "prompt": "vertical 9:16 composition"},
+    "16:9": {"w": 1280, "h": 720, "up_w": 2560, "up_h": 1440, "prompt": "widescreen 16:9 horizontal composition"},
+    "1:1":  {"w": 1080, "h": 1080, "up_w": 2160, "up_h": 2160, "prompt": "square 1:1 composition"},
+}
+
+CAPTION_STYLES = {
+    "yellow_pop": {
+        "label": "Yellow Pop",
+        "primary": "&H0000FFFF",
+        "outline": "&H00000000",
+        "back": "&H96000000",
+        "border_style": 1,
+        "outline_w": 5,
+        "shadow": 2,
+        "pop": r"{\fad(50,40)\fscx90\fscy90\t(0,110,\fscx106\fscy106)\t(110,200,\fscx100\fscy100)}",
+    },
+    "white_box": {
+        "label": "White Box",
+        "primary": "&H00FFFFFF",
+        "outline": "&H00121218",
+        "back": "&H00121218",
+        "border_style": 3,
+        "outline_w": 10,
+        "shadow": 0,
+        "pop": r"{\fad(60,40)}",
+    },
+    "neon_cyan": {
+        "label": "Neon Cyan",
+        "primary": "&H00FFFF00",
+        "outline": "&H00200A00",
+        "back": "&H80000000",
+        "border_style": 1,
+        "outline_w": 5,
+        "shadow": 3,
+        "pop": r"{\fad(45,40)\fscx92\fscy92\t(0,100,\fscx108\fscy108)\t(100,190,\fscx100\fscy100)}",
+    },
+    "minimal_clean": {
+        "label": "Minimal Clean",
+        "primary": "&H00FFFFFF",
+        "outline": "&H00000000",
+        "back": "&H64000000",
+        "border_style": 1,
+        "outline_w": 3,
+        "shadow": 1,
+        "pop": r"{\fad(80,60)}",
+    },
+}
 
 TONE_PRESETS = {
     "comedy": {
@@ -237,7 +288,61 @@ def get_presets():
         "sfx_cues": [c for c in VALID_SFX_CUES if c != "none"],
         "custom_sfx_loaded": custom_sfx,
         "sfx_library": [{"id": k, "use_when": v} for k, v in available_real_sfx().items()],
+        "aspect_ratios": list(ASPECT_RATIOS.keys()),
+        "caption_styles": [{"id": k, "label": v["label"]} for k, v in CAPTION_STYLES.items()],
     }
+
+
+class ScriptGenerateRequest(BaseModel):
+    idea: str
+    target_lang: str = "hi"
+    reel_tone: str = "comedy"
+    duration_sec: int = 35
+
+
+@app.post("/api/generate-script")
+def generate_script(req: ScriptGenerateRequest, x_passcode: str = Header(default="")):
+    if x_passcode != TEAM_PASSCODE:
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+    if not GEMINI_API_KEY:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured on the server")
+    idea = req.idea.strip()
+    if not idea:
+        raise HTTPException(status_code=400, detail="Please enter an idea or topic first")
+
+    lang_name = LANG_NAMES.get(req.target_lang, req.target_lang)
+    tone_key = req.reel_tone.lower().strip()
+    preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
+    dur = max(15, min(90, int(req.duration_sec)))
+    target_words = max(35, int(dur * 2.2))
+
+    prompt = (
+        f"Write a punchy, ready-to-narrate {dur}-second social media Reel script (~{target_words} words) "
+        f"in natural spoken {lang_name} ({lang_name} script) with a {preset['voice_tone']}.\n"
+        f"Topic / Idea: {idea}\n"
+        f"Rules:\n"
+        f"- Start with an immediate hook in the first sentence.\n"
+        f"- Write short, crisp spoken sentences separated by newlines.\n"
+        f"- Output ONLY the spoken {lang_name} narration text. No stage directions, no speaker labels, no brackets, no markdown, no English translation."
+    )
+
+    headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+
+    with httpx.Client(timeout=30.0) as client:
+        for model in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                res = client.post(url, headers=headers, json=payload)
+                if res.status_code == 200:
+                    data = res.json()
+                    script = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    if script:
+                        return {"script": script}
+            except Exception:
+                continue
+
+    raise HTTPException(status_code=502, detail="Could not generate script right now. Please try again.")
 
 
 def extract_text(file_path: str, filename: str, target_lang: str = "hi"):
@@ -716,42 +821,54 @@ def build_subtitle_entries(chunk_timings: list, max_words_per_caption: int = 4) 
     return entries
 
 
-def write_srt_and_ass(entries: list, srt_path: str, ass_path: str):
-    """Writes both a standard downloadable .srt file and a styled 720x1280 Reel .ass file."""
+def write_srt_and_ass(
+    entries: list,
+    srt_path: str,
+    ass_path: str,
+    aspect_ratio: str = "9:16",
+    caption_style: str = "yellow_pop",
+):
+    """Writes both a standard downloadable .srt file and a styled .ass file scaled to aspect_ratio."""
     with open(srt_path, "w", encoding="utf-8") as f:
         for i, e in enumerate(entries, start=1):
             f.write(f"{i}\n")
             f.write(f"{format_srt_time(e['start_ms'])} --> {format_srt_time(e['end_ms'])}\n")
             f.write(f"{e['text']}\n\n")
 
-    ass_header = """[Script Info]
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    cs = CAPTION_STYLES.get(caption_style, CAPTION_STYLES["yellow_pop"])
+    font_size = 54 if aspect_ratio == "9:16" else (48 if aspect_ratio == "1:1" else 44)
+    margin_v = 210 if aspect_ratio == "9:16" else (110 if aspect_ratio == "1:1" else 64)
+
+    ass_header = f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: 720
-PlayResY: 1280
+PlayResX: {ar['w']}
+PlayResY: {ar['h']}
 WrapStyle: 0
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: ReelCap,DejaVu Sans,54,&H0000FFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,5,2,2,40,40,210,1
+Style: ReelCap,DejaVu Sans,{font_size},{cs['primary']},&H00FFFFFF,{cs['outline']},{cs['back']},-1,0,0,0,100,100,0,0,{cs['border_style']},{cs['outline_w']},{cs['shadow']},2,40,40,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(ass_header)
-        # quick "pop" entrance: fade in while scaling 90% -> 106% -> 100%
-        POP = r"{\fad(50,40)\fscx90\fscy90\t(0,110,\fscx106\fscy106)\t(110,200,\fscx100\fscy100)}"
+        pop_tag = cs["pop"]
         for e in entries:
             safe_txt = e["text"].replace("{", "(").replace("}", ")").replace("\n", "\\N")
             f.write(
-                f"Dialogue: 0,{format_ass_time(e['start_ms'])},{format_ass_time(e['end_ms'])},ReelCap,,0,0,0,,{POP}{safe_txt}\n"
+                f"Dialogue: 0,{format_ass_time(e['start_ms'])},{format_ass_time(e['end_ms'])},ReelCap,,0,0,0,,{pop_tag}{safe_txt}\n"
             )
 
 
-def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str):
-    """Generates a crisp HD 720x1280 2D cartoon frame via Pollinations.ai with retry."""
-    encoded = urllib.parse.quote(prompt)
+def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
+    """Generates a crisp 2D cartoon frame via Pollinations.ai matching the chosen aspect ratio."""
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    full_prompt = f"{prompt}, {ar['prompt']}"
+    encoded = urllib.parse.quote(full_prompt)
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
 
     last_err = None
@@ -759,7 +876,7 @@ def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: 
         seed = random.randint(1000, 999999)
         url = (
             f"https://gen.pollinations.ai/image/{encoded}"
-            f"?model=flux&width=720&height=1280&nologo=true&enhance=true&seed={seed}"
+            f"?model=flux&width={ar['w']}&height={ar['h']}&nologo=true&enhance=true&seed={seed}"
         )
         try:
             res = client.get(url, headers=headers, timeout=90.0)
@@ -788,7 +905,7 @@ TONE_MOTION = {
 }
 
 
-def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, output_clip: str, tone_key: str = "solo"):
+def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, output_clip: str, tone_key: str = "solo", aspect_ratio: str = "9:16"):
     """
     Renders one HD 720x1280 animated clip with an eased (smooth start/stop) camera move.
     The still is upscaled 3x first so zoompan has sub-pixel headroom; this removes the shaky,
@@ -821,10 +938,11 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
     else:            # push-in toward the upper third where cartoon faces usually are
         z, x, y = f"1+{zmax}*{ease}", cx, "(ih-ih/zoom)*0.3"
 
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     vf = (
-        "scale=1440:2560:force_original_aspect_ratio=increase:flags=lanczos,crop=1440:2560,"
+        f"scale={ar['up_w']}:{ar['up_h']}:force_original_aspect_ratio=increase:flags=lanczos,crop={ar['up_w']}:{ar['up_h']},"
         "unsharp=5:5:0.5:5:5:0.0,"
-        f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=720x1280:fps={fps},"
+        f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={ar['w']}x{ar['h']}:fps={fps},"
         "eq=saturation=1.12:contrast=1.04,format=yuv420p"
     )
     cmd = [
@@ -879,6 +997,7 @@ def build_reel_video(
     transitions: list,
     ass_path: str | None = None,
     tone_key: str = "solo",
+    aspect_ratio: str = "9:16",
 ):
     """
     Low-RAM Reel pipeline:
@@ -906,7 +1025,7 @@ def build_reel_video(
                 # every clip except the very last one carries a tail for the cross-fade
                 render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
                 clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
-                render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key)
+                render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
                 clips.append(clip_path)
                 temp_files.append(clip_path)
 
@@ -976,6 +1095,8 @@ def process_job(
     reel_tone: str = "comedy",
     enable_sfx: bool = True,
     burn_subtitles: bool = True,
+    aspect_ratio: str = "9:16",
+    caption_style: str = "yellow_pop",
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -1090,7 +1211,7 @@ def process_job(
                     per_scene_sec = chunk_sec / len(analysis["scene_prompts"])
                     for s_idx, prompt in enumerate(analysis["scene_prompts"]):
                         img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}_{s_idx}.jpg")
-                        generate_pollinations_image(client, prompt, img_path)
+                        generate_pollinations_image(client, prompt, img_path, aspect_ratio)
                         image_paths.append(img_path)
                         scene_durations.append(per_scene_sec)
 
@@ -1098,7 +1219,7 @@ def process_job(
         srt_entries = build_subtitle_entries(chunk_timings)
         out_srt = os.path.join(OUTPUT_DIR, f"{job_id}.srt")
         out_ass = os.path.join(OUTPUT_DIR, f"{job_id}.ass")
-        write_srt_and_ass(srt_entries, out_srt, out_ass)
+        write_srt_and_ass(srt_entries, out_srt, out_ass, aspect_ratio=aspect_ratio, caption_style=caption_style)
         JOBS[job_id]["srt_file"] = out_srt
         JOBS[job_id]["has_srt"] = True
         JOBS[job_id]["sfx_used"] = [cue for _, cue in sfx_events]
@@ -1152,6 +1273,7 @@ def process_job(
                 transitions=preset["transitions"],
                 ass_path=out_ass if burn_subtitles else None,
                 tone_key=tone_key,
+                aspect_ratio=aspect_ratio,
             )
             for p in image_paths:
                 if os.path.exists(p):
@@ -1180,8 +1302,9 @@ def process_job(
 @app.post("/api/create-job")
 async def create_job(
     background_tasks: BackgroundTasks,
-    book: UploadFile = File(...),
     bgm: UploadFile = File(...),
+    book: Optional[UploadFile] = File(default=None),
+    script_text: str = Form(""),
     source_lang: str = Form("sa"),
     target_lang: str = Form("hi"),
     voice: str = Form("Amit"),
@@ -1193,18 +1316,30 @@ async def create_job(
     reel_tone: str = Form("comedy"),
     enable_sfx: bool = Form(True),
     burn_subtitles: bool = Form(True),
+    aspect_ratio: str = Form("9:16"),
+    caption_style: str = Form("yellow_pop"),
     x_passcode: str = Header(default=""),
 ):
     if x_passcode != TEAM_PASSCODE:
         raise HTTPException(status_code=401, detail="Invalid team passcode")
 
+    if book is None and not script_text.strip():
+        raise HTTPException(status_code=400, detail="Upload a script file or paste script text")
+
     _prune_old_jobs()
     job_id = str(uuid.uuid4())[:8]
-    book_path = os.path.join(OUTPUT_DIR, f"{job_id}_{book.filename}")
-    bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
+    if book is not None and book.filename:
+        book_name = book.filename
+        book_path = os.path.join(OUTPUT_DIR, f"{job_id}_{book_name}")
+        with open(book_path, "wb") as f:
+            shutil.copyfileobj(book.file, f)
+    else:
+        book_name = f"script_{job_id}.txt"
+        book_path = os.path.join(OUTPUT_DIR, book_name)
+        with open(book_path, "w", encoding="utf-8") as f:
+            f.write(script_text.strip())
 
-    with open(book_path, "wb") as f:
-        shutil.copyfileobj(book.file, f)
+    bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
     with open(bgm_path, "wb") as f:
         shutil.copyfileobj(bgm.file, f)
 
@@ -1213,7 +1348,7 @@ async def create_job(
         process_job,
         job_id,
         book_path,
-        book.filename,
+        book_name,
         bgm_path,
         target_lang,
         voice,
@@ -1225,6 +1360,8 @@ async def create_job(
         reel_tone,
         enable_sfx,
         burn_subtitles,
+        aspect_ratio,
+        caption_style,
     )
     return {"job_id": job_id}
 
@@ -1260,3 +1397,447 @@ def download_srt(job_id: str):
         media_type="application/x-subrip",
         filename=f"Reel_{job_id}_Hinglish.srt",
     )
+
+
+# ============================================================================
+# FLIKI-STYLE STUDIO EXTENSIONS: Built-in BGM, Voice Previews & Storyboard API
+# ============================================================================
+
+BGM_CACHE_DIR = os.path.join(OUTPUT_DIR, "bgm_cache")
+VOICE_PREVIEW_DIR = os.path.join(OUTPUT_DIR, "voice_previews")
+os.makedirs(BGM_CACHE_DIR, exist_ok=True)
+os.makedirs(VOICE_PREVIEW_DIR, exist_ok=True)
+
+DRAFTS = {}  # In-memory storyboard drafts (pruned to MAX_RETAINED_JOBS)
+
+BUILTIN_BGMS = {
+    "upbeat_comedy": {
+        "label": "Upbeat Comedy",
+        "mood": "Playful, bouncy rhythm",
+        "lavfi": "aevalsrc='0.14*sin(2*PI*261.63*t)*abs(sin(2*PI*2*t))+0.10*sin(2*PI*329.63*t)*abs(sin(2*PI*4*t))+0.08*sin(2*PI*392.00*t)*abs(sin(2*PI*1*t))':s=24000:d=16",
+    },
+    "warm_story": {
+        "label": "Warm Storytelling",
+        "mood": "Gentle, cozy acoustic pad",
+        "lavfi": "aevalsrc='0.15*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*0.25*t))+0.10*sin(2*PI*277.18*t)*(0.5+0.5*sin(2*PI*0.5*t))+0.07*sin(2*PI*329.63*t)':s=24000:d=16",
+    },
+    "inspiring_rise": {
+        "label": "Inspiring Rise",
+        "mood": "Uplifting motivational swell",
+        "lavfi": "aevalsrc='0.14*sin(2*PI*196*t)*(0.7+0.3*sin(2*PI*0.5*t))+0.11*sin(2*PI*246.94*t)+0.09*sin(2*PI*293.66*t)*(0.5+0.5*sin(2*PI*1*t))':s=24000:d=16",
+    },
+    "lofi_chill": {
+        "label": "Lo-Fi Chill",
+        "mood": "Smooth, relaxed lo-fi hum",
+        "lavfi": "aevalsrc='0.14*sin(2*PI*174.61*t)+0.10*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*0.5*t))+0.06*sin(2*PI*261.63*t)*abs(sin(2*PI*1*t))':s=24000:d=16",
+    },
+    "serene_devotional": {
+        "label": "Serene Devotional",
+        "mood": "Calm tanpura-style drone",
+        "lavfi": "aevalsrc='0.18*sin(2*PI*130.81*t)+0.12*sin(2*PI*196.00*t)*(0.7+0.3*sin(2*PI*0.2*t))+0.08*sin(2*PI*261.63*t)*(0.6+0.4*sin(2*PI*0.35*t))':s=24000:d=16",
+    },
+}
+
+VOICE_PREVIEW_SAMPLES = {
+    "hi": "नमस्ते! आज हम एक शानदार कहानी और रील बनाने जा रहे हैं।",
+    "bn": "নমস্কার! আজ আমরা দারুণ একটা গল্প আর রিল বানাতে চলেছি।",
+    "ta": "வணக்கம்! இன்று நாம் ஒரு சுவாரஸ்யமான கதையை உருவாக்கப் போகிறோம்.",
+    "te": "నమస్కారం! ఈరోజు మనం ఒక అద్భుతమైన కథను రూపొందించబోతున్నాం.",
+    "mr": "नमस्कार! आज आपण एक छान गोष्ट आणि रील तयार करणार आहोत.",
+    "gu": "નમસ્તે! આજે આપણે એક સરસ વાર્તા અને રીલ બનાવવા જઈ રહ્યા છીએ.",
+    "kn": "ನಮಸ್ಕಾರ! ಇಂದು ನಾವು ಒಂದು ಅದ್ಭುತ ಕಥೆಯನ್ನು ರಚಿಸಲಿದ್ದೇವೆ.",
+    "ml": "നമസ്കാരം! ഇന്ന് നമ്മൾ ഒരു മനോഹരമായ കഥ നിർമ്മിക്കാൻ പോകുകയാണ്.",
+    "pa": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ! ਅੱਜ ਅਸੀਂ ਇੱਕ ਸ਼ਾਨਦਾਰ ਕਹਾਣੀ ਬਣਾਉਣ ਜਾ ਰਹੇ ਹਾਂ।",
+    "sa": "नमस्ते! अद्य वयं एकां सुन्दरीं कथां रचयामः।",
+    "en": "Hello! Let us turn your script into an engaging story and animated reel.",
+}
+
+
+def get_or_generate_builtin_bgm(preset_id: str) -> str | None:
+    """Returns path to a cached built-in BGM wav file, generating it with FFmpeg on first use."""
+    if not preset_id or preset_id == "none":
+        return None
+    cfg = BUILTIN_BGMS.get(preset_id)
+    if not cfg:
+        return None
+    out_wav = os.path.join(BGM_CACHE_DIR, f"{preset_id}.wav")
+    if os.path.exists(out_wav):
+        return out_wav
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", cfg["lavfi"], "-ar", "24000", "-ac", "1", out_wav],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return out_wav
+
+
+@app.get("/api/bgm-library")
+def get_bgm_library():
+    return {
+        "presets": [
+            {"id": k, "label": v["label"], "mood": v["mood"]}
+            for k, v in BUILTIN_BGMS.items()
+        ]
+    }
+
+
+@app.get("/api/bgm-preview/{preset_id}")
+def preview_builtin_bgm(preset_id: str):
+    path = get_or_generate_builtin_bgm(preset_id)
+    if not path or not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="BGM preset not found")
+    return FileResponse(path, media_type="audio/wav", filename=f"{preset_id}.wav")
+
+
+class VoicePreviewRequest(BaseModel):
+    voice: str = "Amit"
+    target_lang: str = "hi"
+
+
+@app.post("/api/preview-voice")
+def preview_voice(req: VoicePreviewRequest, x_passcode: str = Header(default="")):
+    if x_passcode != TEAM_PASSCODE:
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+    safe_voice = re.sub(r"[^a-zA-Z0-9_-]", "", req.voice) or "Amit"
+    safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", req.target_lang) or "hi"
+    cache_path = os.path.join(VOICE_PREVIEW_DIR, f"{safe_lang}_{safe_voice}.wav")
+    if not os.path.exists(cache_path):
+        sample_text = VOICE_PREVIEW_SAMPLES.get(safe_lang, VOICE_PREVIEW_SAMPLES["en"])
+        headers = {"Authorization": f"Bearer {BODHAN_API_KEY}", "Content-Type": "application/json"}
+        with httpx.Client(timeout=45.0) as client:
+            wav_bytes = synthesize_bodhan_tts(client, sample_text, req.voice, req.target_lang, headers)
+        with open(cache_path, "wb") as f:
+            f.write(wav_bytes)
+    return FileResponse(cache_path, media_type="audio/wav", filename=f"preview_{safe_lang}_{safe_voice}.wav")
+
+
+class DraftStoryboardRequest(BaseModel):
+    script_text: str
+    target_lang: str = "hi"
+    voice: str = "Amit"
+    mode: str = "already_translated"
+    reel_tone: str = "comedy"
+    visual_style: str = "2D Indian Cartoon"
+    aspect_ratio: str = "9:16"
+    enable_sfx: bool = True
+    preview: bool = True
+
+
+@app.post("/api/draft-storyboard")
+def draft_storyboard(req: DraftStoryboardRequest, x_passcode: str = Header(default="")):
+    if x_passcode != TEAM_PASSCODE:
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+    raw_text = req.script_text.strip()
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Script text cannot be empty")
+
+    tone_key = req.reel_tone.lower().strip()
+    if tone_key not in TONE_PRESETS:
+        tone_key = "solo"
+    preset = TONE_PRESETS[tone_key]
+    use_sfx = req.enable_sfx and preset.get("default_sfx_allowed", True)
+
+    chunks = chunk_text(raw_text, max_chars=220)
+    if req.preview:
+        chunks = chunks[:4]
+
+    draft_id = str(uuid.uuid4())[:8]
+    translate_headers = {
+        "Authorization": f"Bearer {BODHAN_TRANSLATE_KEY or BODHAN_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    scenes = []
+    with httpx.Client(timeout=60.0) as client:
+        for idx, chunk in enumerate(chunks):
+            spoken_text = chunk
+            if req.mode == "translate":
+                spoken_text = translate_chunk(client, chunk, req.target_lang, translate_headers, tone_key)
+
+            analysis = analyze_chunk_for_reel(
+                client=client,
+                text_chunk=spoken_text,
+                target_lang=req.target_lang,
+                visual_style=req.visual_style,
+                tone_key=tone_key,
+                num_scenes=1,
+                want_video=True,
+                enable_sfx=use_sfx,
+            )
+
+            prompt = analysis["scene_prompts"][0] if analysis["scene_prompts"] else f"Expressive 2D Indian cartoon scene, {CARTOON_BASE_STYLE}"
+            img_filename = f"{draft_id}_scene_{idx}.jpg"
+            img_path = os.path.join(OUTPUT_DIR, img_filename)
+            generate_pollinations_image(client, prompt, img_path, req.aspect_ratio)
+
+            scenes.append({
+                "id": f"sc_{idx + 1}",
+                "text": spoken_text,
+                "caption": analysis["romanized_text"],
+                "voice": req.voice,
+                "sfx_cue": analysis["sfx_cue"] if (0 < idx < len(chunks) - 1) else "none",
+                "visual_prompt": prompt,
+                "image_file": img_filename,
+                "image_url": f"/api/scene-image/{draft_id}/{img_filename}",
+            })
+
+    DRAFTS[draft_id] = {
+        "draft_id": draft_id,
+        "aspect_ratio": req.aspect_ratio,
+        "scenes": scenes,
+    }
+    return {"draft_id": draft_id, "scenes": scenes}
+
+
+@app.get("/api/scene-image/{draft_id}/{filename}")
+def get_scene_image(draft_id: str, filename: str):
+    safe_name = os.path.basename(filename)
+    img_path = os.path.join(OUTPUT_DIR, safe_name)
+    if not os.path.exists(img_path):
+        raise HTTPException(status_code=404, detail="Scene image not found")
+    return FileResponse(img_path, media_type="image/jpeg")
+
+
+class RegenerateImageRequest(BaseModel):
+    draft_id: str
+    prompt: str
+    aspect_ratio: str = "9:16"
+
+
+@app.post("/api/regenerate-scene-image")
+def regenerate_scene_image(req: RegenerateImageRequest, x_passcode: str = Header(default="")):
+    if x_passcode != TEAM_PASSCODE:
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+    img_filename = f"{req.draft_id}_regen_{uuid.uuid4().hex[:6]}.jpg"
+    img_path = os.path.join(OUTPUT_DIR, img_filename)
+    full_prompt = req.prompt.strip()
+    if "2D" not in full_prompt and "cartoon" not in full_prompt.lower():
+        full_prompt = f"{full_prompt}, {CARTOON_BASE_STYLE}"
+    with httpx.Client(timeout=90.0) as client:
+        generate_pollinations_image(client, full_prompt, img_path, req.aspect_ratio)
+    return {
+        "image_file": img_filename,
+        "image_url": f"/api/scene-image/{req.draft_id}/{img_filename}",
+    }
+
+
+def process_storyboard_job(
+    job_id: str,
+    scenes: list,
+    bgm_path: str | None,
+    bgm_is_temp: bool,
+    target_lang: str,
+    bgm_db: int,
+    output_format: str,
+    reel_tone: str,
+    enable_sfx: bool,
+    burn_subtitles: bool,
+    aspect_ratio: str,
+    caption_style: str,
+):
+    try:
+        tone_key = reel_tone.lower().strip()
+        if tone_key not in TONE_PRESETS:
+            tone_key = "solo"
+        preset = TONE_PRESETS[tone_key]
+        use_sfx = enable_sfx and preset.get("default_sfx_allowed", True)
+
+        JOBS[job_id]["total"] = len(scenes)
+        JOBS[job_id]["status"] = "processing"
+        headers = {
+            "Authorization": f"Bearer {BODHAN_API_KEY}",
+            "Content-Type": "application/json",
+        }
+
+        intro_ms = 800 if tone_key in ("comedy", "sales") else 1600
+        outro_ms = 1500 if tone_key in ("comedy", "sales") else 2500
+
+        full_narration = AudioSegment.empty()
+        base_pause_ms = preset["pause_ms"]
+        image_paths = []
+        scene_durations = []
+        chunk_timings = []
+        sfx_events = []
+
+        with httpx.Client(timeout=60.0) as client:
+            for idx, sc in enumerate(scenes):
+                JOBS[job_id]["current"] = idx + 1
+                spoken = str(sc.get("text", "")).strip()
+                if not spoken:
+                    continue
+                voice_name = str(sc.get("voice", "Amit")).strip() or "Amit"
+                wav_bytes = synthesize_bodhan_tts(client, spoken, voice_name, target_lang, headers)
+
+                wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_sb_{idx}.wav")
+                with open(wav_path, "wb") as f:
+                    f.write(wav_bytes)
+                seg = AudioSegment.from_wav(wav_path)
+                os.remove(wav_path)
+
+                seg_ms = len(seg)
+                chunk_start_ms = intro_ms + len(full_narration)
+                chunk_end_ms = chunk_start_ms + seg_ms
+
+                caption_text = str(sc.get("caption", "")).strip() or spoken
+                chunk_timings.append({
+                    "start_ms": chunk_start_ms,
+                    "end_ms": chunk_end_ms,
+                    "text": caption_text,
+                })
+
+                cue = str(sc.get("sfx_cue", "none")).strip().lower()
+                effective_pause_ms = base_pause_ms
+                if use_sfx and cue and cue != "none":
+                    sfx_seg = get_or_generate_sfx(cue)
+                    if sfx_seg is not None:
+                        sfx_events.append((chunk_end_ms + 80, cue))
+                        effective_pause_ms = max(base_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
+
+                full_narration += seg + AudioSegment.silent(duration=effective_pause_ms)
+                chunk_sec = (seg_ms + effective_pause_ms) / 1000.0
+
+                if output_format == "video":
+                    img_file = os.path.basename(str(sc.get("image_file", "")))
+                    img_path = os.path.join(OUTPUT_DIR, img_file) if img_file else ""
+                    if not img_path or not os.path.exists(img_path):
+                        prompt = str(sc.get("visual_prompt", "")).strip() or f"2D Indian cartoon scene, {CARTOON_BASE_STYLE}"
+                        img_path = os.path.join(OUTPUT_DIR, f"{job_id}_sb_gen_{idx}.jpg")
+                        generate_pollinations_image(client, prompt, img_path, aspect_ratio)
+                    image_paths.append(img_path)
+                    scene_durations.append(chunk_sec)
+
+        srt_entries = build_subtitle_entries(chunk_timings)
+        out_srt = os.path.join(OUTPUT_DIR, f"{job_id}.srt")
+        out_ass = os.path.join(OUTPUT_DIR, f"{job_id}.ass")
+        write_srt_and_ass(srt_entries, out_srt, out_ass, aspect_ratio=aspect_ratio, caption_style=caption_style)
+        JOBS[job_id]["srt_file"] = out_srt
+        JOBS[job_id]["has_srt"] = True
+        JOBS[job_id]["sfx_used"] = [cue for _, cue in sfx_events]
+
+        JOBS[job_id]["status"] = "mixing"
+        outro_laugh = get_outro_laugh_sfx() if (output_format == "video" and use_sfx) else None
+        if outro_laugh is not None:
+            outro_ms = max(outro_ms, len(outro_laugh) + 400)
+
+        total_ms = len(full_narration) + intro_ms + outro_ms
+        if bgm_path and os.path.exists(bgm_path):
+            bgm = AudioSegment.from_file(bgm_path) + bgm_db
+            bgm_looped = (
+                (bgm * ((total_ms // len(bgm)) + 1))[:total_ms]
+                .fade_in(min(intro_ms, 1500))
+                .fade_out(min(outro_ms, 2500))
+            )
+            final_audio = bgm_looped.overlay(full_narration, position=intro_ms)
+            del bgm, bgm_looped
+        else:
+            final_audio = AudioSegment.silent(duration=total_ms).overlay(full_narration, position=intro_ms)
+
+        for pos_ms, cue in sfx_events:
+            sfx_seg = get_or_generate_sfx(cue)
+            if sfx_seg is not None:
+                sfx_seg = sfx_seg - 2
+                final_audio = final_audio.overlay(sfx_seg, position=min(pos_ms, max(0, len(final_audio) - 200)))
+
+        if outro_laugh is not None:
+            outro_pos = intro_ms + len(full_narration)
+            final_audio = final_audio.overlay(outro_laugh, position=outro_pos)
+
+        out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
+        final_audio.export(out_mp3, format="mp3", bitrate="192k")
+
+        del full_narration, final_audio, outro_laugh
+        gc.collect()
+
+        if output_format == "video" and image_paths:
+            JOBS[job_id]["status"] = "rendering_video"
+            scene_durations[0] += intro_ms / 1000.0
+            scene_durations[-1] += outro_ms / 1000.0
+            out_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}.mp4")
+            build_reel_video(
+                image_paths=image_paths,
+                durations=scene_durations,
+                audio_path=out_mp3,
+                output_mp4=out_mp4,
+                job_id=job_id,
+                transitions=preset["transitions"],
+                ass_path=out_ass if burn_subtitles else None,
+                tone_key=tone_key,
+                aspect_ratio=aspect_ratio,
+            )
+            if os.path.exists(out_ass):
+                os.remove(out_ass)
+            if os.path.exists(out_mp3):
+                os.remove(out_mp3)
+            JOBS[job_id]["file"] = out_mp4
+        else:
+            JOBS[job_id]["file"] = out_mp3
+
+        JOBS[job_id]["status"] = "completed"
+    except Exception as e:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(e)
+    finally:
+        if bgm_is_temp and bgm_path and os.path.exists(bgm_path):
+            try:
+                os.remove(bgm_path)
+            except OSError:
+                pass
+
+
+@app.post("/api/render-storyboard")
+async def render_storyboard(
+    background_tasks: BackgroundTasks,
+    scenes_json: str = Form(...),
+    target_lang: str = Form("hi"),
+    bgm_preset: str = Form("upbeat_comedy"),
+    bgm: Optional[UploadFile] = File(default=None),
+    bgm_db: int = Form(-24),
+    output_format: str = Form("video"),
+    reel_tone: str = Form("comedy"),
+    enable_sfx: bool = Form(True),
+    burn_subtitles: bool = Form(True),
+    aspect_ratio: str = Form("9:16"),
+    caption_style: str = Form("yellow_pop"),
+    x_passcode: str = Header(default=""),
+):
+    if x_passcode != TEAM_PASSCODE:
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+
+    try:
+        scenes = json.loads(scenes_json)
+        if not isinstance(scenes, list) or not scenes:
+            raise ValueError("Empty scenes")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid scenes_json payload")
+
+    _prune_old_jobs()
+    job_id = str(uuid.uuid4())[:8]
+
+    bgm_path = None
+    bgm_is_temp = False
+    if bgm is not None and bgm.filename:
+        bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
+        with open(bgm_path, "wb") as f:
+            shutil.copyfileobj(bgm.file, f)
+        bgm_is_temp = True
+    elif bgm_preset and bgm_preset != "none":
+        bgm_path = get_or_generate_builtin_bgm(bgm_preset)
+
+    JOBS[job_id] = {"status": "queued", "current": 0, "total": len(scenes), "has_srt": False}
+    background_tasks.add_task(
+        process_storyboard_job,
+        job_id,
+        scenes,
+        bgm_path,
+        bgm_is_temp,
+        target_lang,
+        bgm_db,
+        output_format,
+        reel_tone,
+        enable_sfx,
+        burn_subtitles,
+        aspect_ratio,
+        caption_style,
+    )
+    return {"job_id": job_id}
