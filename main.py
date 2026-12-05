@@ -106,10 +106,16 @@ def chunk_text(text: str, max_chars: int = 220):
 
 
 def generate_scene_prompt(client: httpx.Client, text_chunk: str, visual_style: str) -> str:
-    """Uses Gemini 3.5 Flash-Lite to turn any language text into a clean English image prompt."""
+    """Uses Gemini with automatic model fallback and safe error handling to write an English image prompt."""
+    fallback_prompt = f"{visual_style}, cinematic vertical 9:16 atmospheric scene, warm lighting, highly detailed, no text"
     if not GEMINI_API_KEY:
-        return f"{visual_style}, cinematic vertical 9:16 scene, warm lighting, no text"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
+        return fallback_prompt
+
+    models = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
     payload = {
         "contents": [{
             "parts": [{
@@ -122,10 +128,18 @@ def generate_scene_prompt(client: httpx.Client, text_chunk: str, visual_style: s
             }]
         }]
     }
-    res = client.post(url, json=payload, timeout=30.0)
-    res.raise_for_status()
-    data = res.json()
-    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+    for model in models:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            res = client.post(url, headers=headers, json=payload, timeout=30.0)
+            if res.status_code == 200:
+                data = res.json()
+                return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        except Exception:
+            continue
+
+    return fallback_prompt
 
 
 def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str):
