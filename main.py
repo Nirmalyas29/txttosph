@@ -4,13 +4,15 @@ import json
 import uuid
 import shutil
 import tempfile
+import subprocess
+import urllib.parse
 import httpx
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydub import AudioSegment
 
-app = FastAPI(title="Indic Book-to-AudioStory Backend")
+app = FastAPI(title="Indic Book-to-AudioStory & Reel Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,15 +22,18 @@ app.add_middleware(
 )
 
 BODHAN_API_KEY = os.getenv("BODHAN_API_KEY", "")
-TEAM_PASSCODE = os.getenv("TEAM_PASSCODE", "myteam123")
 BODHAN_TRANSLATE_KEY = os.getenv("BODHAN_TRANSLATE_KEY", "")
+TEAM_PASSCODE = os.getenv("TEAM_PASSCODE", "myteam123")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
+
 JOBS = {}  # In-memory job tracker (swap with Upstash Redis when scaling)
 OUTPUT_DIR = tempfile.mkdtemp(prefix="audiostory_")
 
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "Indic Book-to-AudioStory Backend"}
+    return {"status": "ok", "service": "Indic Book-to-AudioStory & Reel Backend"}
 
 
 def extract_text(file_path: str, filename: str) -> str:
@@ -99,6 +104,87 @@ def chunk_text(text: str, max_chars: int = 220):
             chunks.append(cur)
     return chunks
 
+
+def generate_scene_prompt(client: httpx.Client, text_chunk: str, visual_style: str) -> str:
+    """Uses Gemini 3.5 Flash-Lite to turn any language text into a clean English image prompt."""
+    if not GEMINI_API_KEY:
+        return f"{visual_style}, cinematic vertical 9:16 scene, warm lighting, no text"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
+    payload = {
+        "contents": [{
+            "parts": [{
+                "text": (
+                    f"Convert this narration text into a single, vivid English image generation prompt "
+                    f"in the style of '{visual_style}'. Vertical 9:16 composition, cinematic lighting, "
+                    f"no text, no watermarks, no letters. Return ONLY the prompt (max 25 words).\n\n"
+                    f"Text: {text_chunk}"
+                )
+            }]
+        }]
+    }
+    res = client.post(url, json=payload, timeout=30.0)
+    res.raise_for_status()
+    data = res.json()
+    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+
+def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str):
+    """Generates a 720x1280 vertical image via Pollinations.ai."""
+    encoded = urllib.parse.quote(prompt)
+    url = f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=720&height=1280&nologo=true"
+    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
+    res = client.get(url, headers=headers, timeout=90.0)
+    res.raise_for_status()
+    with open(output_path, "wb") as f:
+        f.write(res.content)
+
+
+def build_reel_video(image_paths: list, durations: list, audio_path: str, output_mp4: str):
+    """Syncs images to audio durations with smooth 0.5s crossfade transitions using FFmpeg."""
+    fade = 0.5
+    inputs = []
+    filters = []
+
+    for i, (img, dur) in enumerate(zip(image_paths, durations)):
+        clip_dur = max(dur + (fade if i < len(image_paths) - 1 else 0), 1.5)
+        inputs.extend(["-loop", "1", "-t", f"{clip_dur:.2f}", "-i", img])
+        filters.append(
+            f"[{i}:v]scale=720:1280:force_original_aspect_ratio=increase,"
+            f"crop=720:1280,fps=24,format=yuv420p[v{i}]"
+        )
+
+    if len(image_paths) == 1:
+        video_map = "[v0]"
+    else:
+        offset = max(durations[0] - fade, 0.5)
+        prev = "v0"
+        for i in range(1, len(image_paths)):
+            out_label = f"xf{i}"
+            filters.append(
+                f"[{prev}][v{i}]xfade=transition=fade:duration={fade}:offset={offset:.2f}[{out_label}]"
+            )
+            prev = out_label
+            if i < len(image_paths) - 1:
+                offset += max(durations[i] - fade, 0.5)
+        video_map = f"[{prev}]"
+
+    inputs.extend(["-i", audio_path])
+    audio_idx = len(image_paths)
+
+    cmd = [
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", ";".join(filters),
+        "-map", video_map,
+        "-map", f"{audio_idx}:a",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+        "-c:a", "aac", "-b:a", "128k",
+        "-shortest", "-movflags", "+faststart",
+        output_mp4,
+    ]
+    subprocess.run(cmd, check=True)
+
+
 def process_job(
     job_id: str,
     book_path: str,
@@ -109,6 +195,8 @@ def process_job(
     mode: str,
     bgm_db: int,
     preview: bool,
+    output_format: str = "audio",
+    visual_style: str = "Cinematic Devotional",
 ):
     try:
         JOBS[job_id]["status"] = "extracting"
@@ -130,13 +218,14 @@ def process_job(
 
         full_narration = AudioSegment.empty()
         pause = AudioSegment.silent(duration=1200)
+        image_paths = []
+        chunk_durations = []
 
         with httpx.Client(timeout=60.0) as client:
             for idx, chunk in enumerate(chunks):
                 JOBS[job_id]["current"] = idx + 1
                 text_to_speak = chunk
 
-                # Optional Translation via Bodhan Indic-Translate
                 # Optional Translation via Bodhan Indic-Translate
                 if mode == "translate":
                     t_res = client.post(
@@ -174,8 +263,17 @@ def process_job(
                 with open(wav_path, "wb") as f:
                     f.write(tts_res.content)
 
-                full_narration += AudioSegment.from_wav(wav_path) + pause
+                seg = AudioSegment.from_wav(wav_path)
+                full_narration += seg + pause
+                chunk_durations.append((len(seg) + len(pause)) / 1000.0)
                 os.remove(wav_path)
+
+                # Auto-generate synced 9:16 scene image for Reel Video mode
+                if output_format == "video":
+                    scene_prompt = generate_scene_prompt(client, text_to_speak, visual_style)
+                    img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}.jpg")
+                    generate_pollinations_image(client, scene_prompt, img_path)
+                    image_paths.append(img_path)
 
         JOBS[job_id]["status"] = "mixing"
         bgm = AudioSegment.from_file(bgm_path) + bgm_db
@@ -190,8 +288,21 @@ def process_job(
         out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
         final_audio.export(out_mp3, format="mp3", bitrate="192k")
 
+        if output_format == "video" and image_paths:
+            JOBS[job_id]["status"] = "rendering_video"
+            # Account for 2s BGM intro and 3s BGM outro
+            chunk_durations[0] += 2.0
+            chunk_durations[-1] += 3.0
+            out_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}.mp4")
+            build_reel_video(image_paths, chunk_durations, out_mp3, out_mp4)
+            for p in image_paths:
+                if os.path.exists(p):
+                    os.remove(p)
+            JOBS[job_id]["file"] = out_mp4
+        else:
+            JOBS[job_id]["file"] = out_mp3
+
         JOBS[job_id]["status"] = "completed"
-        JOBS[job_id]["file"] = out_mp3
     except Exception as e:
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["error"] = str(e)
@@ -207,6 +318,8 @@ async def create_job(
     mode: str = Form("already_translated"),
     bgm_db: int = Form(-24),
     preview: bool = Form(True),
+    output_format: str = Form("audio"),
+    visual_style: str = Form("Cinematic Devotional"),
     x_passcode: str = Header(default=""),
 ):
     if x_passcode != TEAM_PASSCODE:
@@ -222,35 +335,4 @@ async def create_job(
         shutil.copyfileobj(bgm.file, f)
 
     JOBS[job_id] = {"status": "queued", "current": 0, "total": 0}
-    background_tasks.add_task(
-        process_job,
-        job_id,
-        book_path,
-        book.filename,
-        bgm_path,
-        target_lang,
-        voice,
-        mode,
-        bgm_db,
-        preview,
-    )
-    return {"job_id": job_id}
-
-
-@app.get("/api/status/{job_id}")
-def get_status(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return JOBS[job_id]
-
-
-@app.get("/api/download/{job_id}")
-def download_audio(job_id: str):
-    job = JOBS.get(job_id)
-    if not job or job.get("status") != "completed":
-        raise HTTPException(status_code=404, detail="Audio not ready")
-    return FileResponse(
-        job["file"],
-        media_type="audio/mpeg",
-        filename=f"AudioStory_{job_id}.mp3",
-    )
+    background_tasks.add
