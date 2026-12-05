@@ -221,4 +221,153 @@ def process_job(
         image_paths = []
         chunk_durations = []
 
-        with
+        with httpx.Client(timeout=60.0) as client:
+            for idx, chunk in enumerate(chunks):
+                JOBS[job_id]["current"] = idx + 1
+                text_to_speak = chunk
+
+                # Optional Translation via Bodhan Indic-Translate
+                if mode == "translate":
+                    t_res = client.post(
+                        "https://api.bodhan.ai/v1/chat/completions",
+                        headers=translate_headers,
+                        json={
+                            "model": "indic-translate",
+                            "messages": [{"role": "user", "content": chunk}],
+                            "target_language_code": target_lang,
+                        },
+                    )
+                    t_res.raise_for_status()
+                    t_data = t_res.json()
+                    text_to_speak = (
+                        t_data.get("choices", [{}])[0]
+                        .get("message", {})
+                        .get("content", chunk)
+                        .strip()
+                    )
+
+                # Narration via Bodhan Indic-Speak (returns 24kHz WAV)
+                tts_res = client.post(
+                    "https://api.bodhan.ai/v1/audio/speech",
+                    headers=headers,
+                    json={
+                        "model": "indic-speak",
+                        "input": text_to_speak,
+                        "voice": voice,
+                        "instructions": json.dumps({"lang": target_lang}),
+                    },
+                )
+                tts_res.raise_for_status()
+
+                wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_{idx}.wav")
+                with open(wav_path, "wb") as f:
+                    f.write(tts_res.content)
+
+                seg = AudioSegment.from_wav(wav_path)
+                full_narration += seg + pause
+                chunk_durations.append((len(seg) + len(pause)) / 1000.0)
+                os.remove(wav_path)
+
+                # Auto-generate synced 9:16 scene image for Reel Video mode
+                if output_format == "video":
+                    scene_prompt = generate_scene_prompt(client, text_to_speak, visual_style)
+                    img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}.jpg")
+                    generate_pollinations_image(client, scene_prompt, img_path)
+                    image_paths.append(img_path)
+
+        JOBS[job_id]["status"] = "mixing"
+        bgm = AudioSegment.from_file(bgm_path) + bgm_db
+        total_ms = len(full_narration) + 5000
+        bgm_looped = (
+            (bgm * ((total_ms // len(bgm)) + 1))[:total_ms]
+            .fade_in(2000)
+            .fade_out(3000)
+        )
+        final_audio = bgm_looped.overlay(full_narration, position=2000)
+
+        out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
+        final_audio.export(out_mp3, format="mp3", bitrate="192k")
+
+        if output_format == "video" and image_paths:
+            JOBS[job_id]["status"] = "rendering_video"
+            # Account for 2s BGM intro and 3s BGM outro
+            chunk_durations[0] += 2.0
+            chunk_durations[-1] += 3.0
+            out_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}.mp4")
+            build_reel_video(image_paths, chunk_durations, out_mp3, out_mp4)
+            for p in image_paths:
+                if os.path.exists(p):
+                    os.remove(p)
+            JOBS[job_id]["file"] = out_mp4
+        else:
+            JOBS[job_id]["file"] = out_mp3
+
+        JOBS[job_id]["status"] = "completed"
+    except Exception as e:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(e)
+
+
+@app.post("/api/create-job")
+async def create_job(
+    background_tasks: BackgroundTasks,
+    book: UploadFile = File(...),
+    bgm: UploadFile = File(...),
+    target_lang: str = Form("hi"),
+    voice: str = Form("Amit"),
+    mode: str = Form("already_translated"),
+    bgm_db: int = Form(-24),
+    preview: bool = Form(True),
+    output_format: str = Form("audio"),
+    visual_style: str = Form("Cinematic Devotional"),
+    x_passcode: str = Header(default=""),
+):
+    if x_passcode != TEAM_PASSCODE:
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+
+    job_id = str(uuid.uuid4())[:8]
+    book_path = os.path.join(OUTPUT_DIR, f"{job_id}_{book.filename}")
+    bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
+
+    with open(book_path, "wb") as f:
+        shutil.copyfileobj(book.file, f)
+    with open(bgm_path, "wb") as f:
+        shutil.copyfileobj(bgm.file, f)
+
+    JOBS[job_id] = {"status": "queued", "current": 0, "total": 0}
+    background_tasks.add_task(
+        process_job,
+        job_id,
+        book_path,
+        book.filename,
+        bgm_path,
+        target_lang,
+        voice,
+        mode,
+        bgm_db,
+        preview,
+        output_format,
+        visual_style,
+    )
+    return {"job_id": job_id}
+
+
+@app.get("/api/status/{job_id}")
+def get_status(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return JOBS[job_id]
+
+
+@app.get("/api/download/{job_id}")
+def download_audio(job_id: str):
+    job = JOBS.get(job_id)
+    if not job or job.get("status") != "completed":
+        raise HTTPException(status_code=404, detail="File not ready")
+    file_path = job["file"]
+    is_video = file_path.endswith(".mp4")
+    return FileResponse(
+        file_path,
+        media_type="video/mp4" if is_video else "audio/mpeg",
+        filename=f"Reel_{job_id}.mp4" if is_video else f"AudioStory_{job_id}.mp3",
+    )
