@@ -169,7 +169,7 @@ def get_presets():
         custom_sfx = sorted([
             os.path.splitext(f)[0]
             for f in os.listdir(SFX_DIR)
-            if f.lower().endswith((".mp3", ".wav", ".ogg"))
+            if f.lower().endswith((".mp3", ".wav", ".ogg", ".m4a"))
         ])
     return {
         "tones": [{"id": k, "label": v["label"]} for k, v in TONE_PRESETS.items()],
@@ -492,13 +492,12 @@ def analyze_chunk_for_reel(
     return result
 
 
-def get_or_generate_sfx(cue: str) -> AudioSegment | None:
+def get_or_generate_sfx(cue: str, max_ms: int = 2200) -> AudioSegment | None:
     """
     Loads a sound effect for the given cue:
-    1. First checks your repo's `sfx/` folder (e.g., `sfx/laugh.mp3`, `sfx/vine_boom.mp3`, `sfx/bruh.mp3`).
-       Drop any trending Indian meme MP3s into `sfx/` and they will automatically be used!
-    2. Otherwise synthesizes a crisp, punchy built-in sound effect with FFmpeg (cached per session)
-       so meme/comic stingers ALWAYS work out-of-the-box with zero broken URLs.
+    1. First checks your repo's `sfx/` folder (e.g., `sfx/outro_laugh.mp3`, `sfx/laugh.mp3`, `sfx/vine_boom.mp3`).
+       Drop any trending Indian meme MP3s/WAVs into `sfx/` and they will automatically be used!
+    2. Otherwise synthesizes a crisp, punchy built-in sound effect with FFmpeg (cached per session).
     """
     cue = (cue or "none").lower().strip()
     if cue == "none":
@@ -510,7 +509,7 @@ def get_or_generate_sfx(cue: str) -> AudioSegment | None:
             custom_path = os.path.join(SFX_DIR, f"{cue}{ext}")
             if os.path.exists(custom_path):
                 seg = AudioSegment.from_file(custom_path)
-                return seg[:2200]  # Keep punchy (max 2.2s)
+                return seg[:max_ms]
 
     # 2. Check synthesized cache
     cached_wav = os.path.join(SFX_CACHE_DIR, f"{cue}.wav")
@@ -567,6 +566,20 @@ def get_or_generate_sfx(cue: str) -> AudioSegment | None:
         return AudioSegment.from_wav(cached_wav)
     except Exception:
         return None
+
+
+def get_outro_laugh_sfx() -> AudioSegment | None:
+    """
+    Loads the signature outro laugh played at the end of every video reel.
+    Checks `sfx/outro_laugh.(mp3|wav|ogg|m4a)` first, then `sfx/laugh.*`, then built-in laugh.
+    """
+    if os.path.isdir(SFX_DIR):
+        for base in ("outro_laugh", "laugh"):
+            for ext in (".mp3", ".wav", ".ogg", ".m4a"):
+                p = os.path.join(SFX_DIR, f"{base}{ext}")
+                if os.path.exists(p):
+                    return AudioSegment.from_file(p)[:5000]
+    return get_or_generate_sfx("laugh", max_ms=5000)
 
 
 def format_srt_time(ms: int) -> str:
@@ -751,7 +764,7 @@ def build_reel_video(
     High-quality, low-RAM Reel pipeline:
     1. Renders each HD 720x1280 cartoon scene sequentially with Ken Burns zoom/pan motion.
     2. Applies tone-matched xfade transitions in RAM-safe batches of 3 clips.
-    3. Concatenates batches, muxes mastered audio + SFX, and burns synced Hinglish Reel captions.
+    3. Concatenates batches, muxes mastered audio + SFX + outro laugh, and burns synced Hinglish Reel captions.
     """
     fade = 0.55
     batch_size = 3
@@ -1020,6 +1033,12 @@ def process_job(
         JOBS[job_id]["sfx_used"] = [cue for _, cue in sfx_events]
 
         JOBS[job_id]["status"] = "mixing"
+
+        # Load signature outro laugh for every video reel and ensure outro_ms fits it cleanly
+        outro_laugh = get_outro_laugh_sfx() if output_format == "video" else None
+        if outro_laugh is not None:
+            outro_ms = max(outro_ms, len(outro_laugh) + 400)
+
         bgm = AudioSegment.from_file(bgm_path) + bgm_db
         total_ms = len(full_narration) + intro_ms + outro_ms
         bgm_looped = (
@@ -1036,11 +1055,16 @@ def process_job(
                 sfx_seg = sfx_seg - 4  # Keep punchy without overpowering narration
                 final_audio = final_audio.overlay(sfx_seg, position=min(pos_ms, max(0, len(final_audio) - 200)))
 
+        # Always overlay the signature laugh sound at the end of every video reel
+        if outro_laugh is not None:
+            outro_pos = intro_ms + len(full_narration)
+            final_audio = final_audio.overlay(outro_laugh - 2, position=outro_pos)
+
         out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
         final_audio.export(out_mp3, format="mp3", bitrate="192k")
 
         # Free pydub RAM before FFmpeg starts (critical on Render 512 MB free tier)
-        del full_narration, bgm, bgm_looped, final_audio
+        del full_narration, bgm, bgm_looped, final_audio, outro_laugh
         gc.collect()
 
         if output_format == "video" and image_paths:
