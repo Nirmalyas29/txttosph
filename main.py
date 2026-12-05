@@ -3,6 +3,7 @@ import re
 import gc
 import json
 import uuid
+import time
 import random
 import shutil
 import difflib
@@ -331,6 +332,34 @@ def translate_chunk(client: httpx.Client, chunk: str, target_lang: str, translat
             return gemini_translated
 
     return translated or chunk
+
+
+def synthesize_bodhan_tts(client: httpx.Client, text_to_speak: str, voice: str, target_lang: str, headers: dict) -> bytes:
+    """
+    Calls Bodhan Indic-Speak with clean {"lang": target_lang} instructions and automatic retry
+    on transient 5xx errors.
+    """
+    last_err = None
+    payload = {
+        "model": "indic-speak",
+        "input": text_to_speak,
+        "voice": voice,
+        "instructions": json.dumps({"lang": target_lang}),
+    }
+    for attempt in range(3):
+        try:
+            tts_res = client.post(
+                "https://api.bodhan.ai/v1/audio/speech",
+                headers=headers,
+                json=payload,
+            )
+            tts_res.raise_for_status()
+            return tts_res.content
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    raise last_err
 
 
 def generate_scene_prompts(
@@ -664,25 +693,12 @@ def process_job(
                 if mode == "translate" and not already_in_target:
                     text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers, tone_key)
 
-                # Narration via Bodhan Indic-Speak with tone-aware delivery instructions
-                tts_res = client.post(
-                    "https://api.bodhan.ai/v1/audio/speech",
-                    headers=headers,
-                    json={
-                        "model": "indic-speak",
-                        "input": text_to_speak,
-                        "voice": voice,
-                        "instructions": json.dumps({
-                            "lang": target_lang,
-                            "style": preset["voice_tone"],
-                        }),
-                    },
-                )
-                tts_res.raise_for_status()
+                # Narration via Bodhan Indic-Speak (clean lang-only instructions + retry)
+                wav_bytes = synthesize_bodhan_tts(client, text_to_speak, voice, target_lang, headers)
 
                 wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_{idx}.wav")
                 with open(wav_path, "wb") as f:
-                    f.write(tts_res.content)
+                    f.write(wav_bytes)
 
                 seg = AudioSegment.from_wav(wav_path)
                 full_narration += seg + pause
