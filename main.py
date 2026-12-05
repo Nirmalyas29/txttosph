@@ -1,5 +1,6 @@
 import os
 import re
+import gc
 import json
 import uuid
 import shutil
@@ -143,9 +144,9 @@ def generate_scene_prompt(client: httpx.Client, text_chunk: str, visual_style: s
 
 
 def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str):
-    """Generates a 720x1280 vertical image via Pollinations.ai."""
+    """Generates a 540x960 vertical image via Pollinations.ai (low RAM for Render free tier)."""
     encoded = urllib.parse.quote(prompt)
-    url = f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=720&height=1280&nologo=true"
+    url = f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=540&height=960&nologo=true"
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
     res = client.get(url, headers=headers, timeout=90.0)
     res.raise_for_status()
@@ -153,50 +154,67 @@ def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: 
         f.write(res.content)
 
 
-def build_reel_video(image_paths: list, durations: list, audio_path: str, output_mp4: str):
-    """Syncs images to audio durations with smooth 0.5s crossfade transitions using FFmpeg."""
-    fade = 0.5
-    inputs = []
-    filters = []
+def build_reel_video(image_paths: list, durations: list, audio_path: str, output_mp4: str, job_id: str):
+    """Low-RAM FFmpeg pipeline: encodes each scene sequentially with smooth fades, then stitches with stream copy."""
+    clip_paths = []
+    concat_file = os.path.join(OUTPUT_DIR, f"{job_id}_concat.txt")
+    fade_dur = 0.4
 
-    for i, (img, dur) in enumerate(zip(image_paths, durations)):
-        clip_dur = max(dur + (fade if i < len(image_paths) - 1 else 0), 1.5)
-        inputs.extend(["-loop", "1", "-t", f"{clip_dur:.2f}", "-i", img])
-        filters.append(
-            f"[{i}:v]scale=720:1280:force_original_aspect_ratio=increase,"
-            f"crop=720:1280,fps=24,format=yuv420p[v{i}]"
-        )
+    try:
+        for i, (img, dur) in enumerate(zip(image_paths, durations)):
+            clip_dur = max(dur, 1.5)
+            fade_out_start = max(clip_dur - fade_dur, 0.5)
+            clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_clip_{i}.mp4")
 
-    if len(image_paths) == 1:
-        video_map = "[v0]"
-    else:
-        offset = max(durations[0] - fade, 0.5)
-        prev = "v0"
-        for i in range(1, len(image_paths)):
-            out_label = f"xf{i}"
-            filters.append(
-                f"[{prev}][v{i}]xfade=transition=fade:duration={fade}:offset={offset:.2f}[{out_label}]"
+            vf = (
+                f"scale=540:960:force_original_aspect_ratio=increase,"
+                f"crop=540:960,fps=15,"
+                f"fade=t=in:st=0:d={fade_dur},"
+                f"fade=t=out:st={fade_out_start:.2f}:d={fade_dur},"
+                f"format=yuv420p"
             )
-            prev = out_label
-            if i < len(image_paths) - 1:
-                offset += max(durations[i] - fade, 0.5)
-        video_map = f"[{prev}]"
 
-    inputs.extend(["-i", audio_path])
-    audio_idx = len(image_paths)
+            cmd = [
+                "ffmpeg", "-y",
+                "-loop", "1",
+                "-t", f"{clip_dur:.2f}",
+                "-i", img,
+                "-vf", vf,
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-crf", "28",
+                "-threads", "1",
+                "-an",
+                clip_path,
+            ]
+            subprocess.run(cmd, check=True)
+            clip_paths.append(clip_path)
 
-    cmd = [
-        "ffmpeg", "-y",
-        *inputs,
-        "-filter_complex", ";".join(filters),
-        "-map", video_map,
-        "-map", f"{audio_idx}:a",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-        "-c:a", "aac", "-b:a", "128k",
-        "-shortest", "-movflags", "+faststart",
-        output_mp4,
-    ]
-    subprocess.run(cmd, check=True)
+        with open(concat_file, "w", encoding="utf-8") as f:
+            for cp in clip_paths:
+                f.write(f"file '{cp}'\n")
+
+        stitch_cmd = [
+            "ffmpeg", "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", concat_file,
+            "-i", audio_path,
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-threads", "1",
+            "-shortest",
+            "-movflags", "+faststart",
+            output_mp4,
+        ]
+        subprocess.run(stitch_cmd, check=True)
+    finally:
+        for cp in clip_paths:
+            if os.path.exists(cp):
+                os.remove(cp)
+        if os.path.exists(concat_file):
+            os.remove(concat_file)
 
 
 def process_job(
@@ -302,13 +320,17 @@ def process_job(
         out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
         final_audio.export(out_mp3, format="mp3", bitrate="192k")
 
+        # Free pydub RAM before FFmpeg starts (critical on Render 512 MB free tier)
+        del full_narration, bgm, bgm_looped, final_audio
+        gc.collect()
+
         if output_format == "video" and image_paths:
             JOBS[job_id]["status"] = "rendering_video"
             # Account for 2s BGM intro and 3s BGM outro
             chunk_durations[0] += 2.0
             chunk_durations[-1] += 3.0
             out_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}.mp4")
-            build_reel_video(image_paths, chunk_durations, out_mp3, out_mp4)
+            build_reel_video(image_paths, chunk_durations, out_mp3, out_mp4, job_id)
             for p in image_paths:
                 if os.path.exists(p):
                     os.remove(p)
