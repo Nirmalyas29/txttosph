@@ -137,19 +137,24 @@ def process_job(
                 text_to_speak = chunk
 
                 # Optional Translation via Bodhan Indic-Translate
+                # Optional Translation via Bodhan Indic-Translate
                 if mode == "translate":
                     t_res = client.post(
-                        "https://api.bodhan.ai/translate",
+                        "https://api.bodhan.ai/v1/chat/completions",
                         headers=translate_headers,
-                        json={"text": chunk, "target_language": target_lang},
+                        json={
+                            "model": "indic-translate",
+                            "messages": [{"role": "user", "content": chunk}],
+                            "target_language_code": target_lang,
+                        },
                     )
                     t_res.raise_for_status()
                     t_data = t_res.json()
                     text_to_speak = (
-                        t_data.get("translation")
-                        or t_data.get("translated_text")
-                        or t_data.get("text")
-                        or chunk
+                        t_data.get("choices", [{}])[0]
+                        .get("message", {})
+                        .get("content", chunk)
+                        .strip()
                     )
 
                 # Narration via Bodhan Indic-Speak (returns 24kHz WAV)
