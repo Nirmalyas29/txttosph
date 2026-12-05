@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydub import AudioSegment
 
-app = FastAPI(title="Indic Book-to-AudioStory & Reel Backend")
+app = FastAPI(title="Indic Book-to-AudioStory & Animated Reel Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -67,21 +67,87 @@ LANG_JSON_KEYS = {
     "sa": ["sanskrit", "sa"],
 }
 
-XFADE_TRANSITIONS = [
-    "smoothleft",
-    "dissolve",
-    "slideup",
-    "wiperight",
-    "smoothright",
-    "fade",
-    "circleopen",
-    "wipeleft",
-]
+# Locked 2D Indian Cartoon / Comic Reel visual style (matches reference video)
+CARTOON_BASE_STYLE = (
+    "2D flat vector cartoon animation illustration, bold clean black ink outlines, "
+    "vibrant flat cel-shaded colors, expressive cute Indian cartoon characters with "
+    "clean stylized faces and rosy cheeks, relatable everyday Indian background, "
+    "modern Instagram animated comic reel style, vertical 9:16 composition, "
+    "strictly no text, no speech bubbles, no letters, no watermark, not 3D, not photorealistic"
+)
+
+TONE_PRESETS = {
+    "comedy": {
+        "label": "Comedy / Skit",
+        "pause_ms": 350,
+        "voice_tone": "playful, witty, expressive conversational comedy delivery with punchy timing",
+        "visual_direction": (
+            "funny exaggerated cartoon facial expressions, playful Indian household or street comedy skit, "
+            "lively character reactions, bright cheerful flat colors"
+        ),
+        "transitions": ["slideup", "smoothleft", "wiperight", "smoothright", "wipeleft"],
+        "scene_cut_sec": 3.5,
+    },
+    "solo": {
+        "label": "Solo Storytelling",
+        "pause_ms": 600,
+        "voice_tone": "warm, relatable, engaging solo storyteller speaking directly to the viewer",
+        "visual_direction": (
+            "relatable solo Indian cartoon narrator character with expressive gestures, "
+            "cozy everyday backdrop, clean storytelling frames"
+        ),
+        "transitions": ["smoothleft", "dissolve", "smoothright", "fade", "slideup"],
+        "scene_cut_sec": 4.5,
+    },
+    "motivational": {
+        "label": "Motivational",
+        "pause_ms": 650,
+        "voice_tone": "confident, inspiring, energetic motivational speaker with clear emphasis",
+        "visual_direction": (
+            "inspiring determined Indian cartoon character, warm sunrise or spotlight backdrop, "
+            "uplifting bold poses, vibrant energetic color palette"
+        ),
+        "transitions": ["slideup", "circleopen", "smoothleft", "dissolve", "wiperight"],
+        "scene_cut_sec": 4.0,
+    },
+    "sales": {
+        "label": "Sales / Promo",
+        "pause_ms": 400,
+        "voice_tone": "crisp, enthusiastic, persuasive, friendly high-energy commercial presenter",
+        "visual_direction": (
+            "energetic confident Indian cartoon presenter, clean vibrant commercial illustration, "
+            "eye-catching props and happy customer reactions, crisp modern flat vector art"
+        ),
+        "transitions": ["wiperight", "slideup", "smoothleft", "circleopen", "wipeleft"],
+        "scene_cut_sec": 3.5,
+    },
+    "devotional": {
+        "label": "Devotional",
+        "pause_ms": 1000,
+        "voice_tone": "calm, serene, respectful, soothing devotional narration",
+        "visual_direction": (
+            "peaceful 2D illustrated Indian mythological and devotional cartoon art, "
+            "soft golden glow, serene temple or nature scenery, clean gentle outlines"
+        ),
+        "transitions": ["dissolve", "fade", "smoothleft", "smoothright"],
+        "scene_cut_sec": 5.0,
+    },
+}
 
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "Indic Book-to-AudioStory & Reel Backend"}
+    return {"status": "ok", "service": "Indic Book-to-AudioStory & Animated Reel Backend"}
+
+
+@app.get("/api/presets")
+def get_presets():
+    return {
+        "tones": [
+            {"id": k, "label": v["label"]}
+            for k, v in TONE_PRESETS.items()
+        ]
+    }
 
 
 def extract_text(file_path: str, filename: str, target_lang: str = "hi"):
@@ -189,12 +255,13 @@ def chunk_text(text: str, max_chars: int = 220):
     return chunks
 
 
-def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: str) -> str:
-    """Translates any source language (including Sanskrit) into pure spoken target language via Gemini."""
+def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: str, tone_key: str) -> str:
+    """Translates any source language into natural, spoken target language matching the chosen Reel tone."""
     if not GEMINI_API_KEY:
         return ""
 
     lang_name = LANG_NAMES.get(target_lang, target_lang)
+    preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
     models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
@@ -204,7 +271,8 @@ def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: st
         "contents": [{
             "parts": [{
                 "text": (
-                    f"Translate the following text accurately into natural, spoken {lang_name}. "
+                    f"Translate the following text accurately into natural, spoken {lang_name} "
+                    f"with a {preset['voice_tone']}. "
                     f"Output ONLY the translated {lang_name} text in {lang_name} script. "
                     f"Do NOT include the original source language, Sanskrit text, transliteration, quotes, or explanations.\n\n"
                     f"Text: {text_chunk}"
@@ -228,7 +296,7 @@ def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: st
     return ""
 
 
-def translate_chunk(client: httpx.Client, chunk: str, target_lang: str, translate_headers: dict) -> str:
+def translate_chunk(client: httpx.Client, chunk: str, target_lang: str, translate_headers: dict, tone_key: str) -> str:
     """
     Translates chunk into target_lang so ONLY the target language is narrated.
     Uses Bodhan Indic-Translate first, and automatically falls back to Gemini if
@@ -256,29 +324,33 @@ def translate_chunk(client: httpx.Client, chunk: str, target_lang: str, translat
     except Exception:
         translated = ""
 
-    # Detect if Bodhan returned empty or left source text untranslated (common for Sanskrit -> Hindi)
     similarity = difflib.SequenceMatcher(None, chunk.strip(), translated.strip()).ratio() if translated else 1.0
     if not translated or similarity > 0.72:
-        gemini_translated = translate_with_gemini(client, chunk, target_lang)
+        gemini_translated = translate_with_gemini(client, chunk, target_lang, tone_key)
         if gemini_translated:
             return gemini_translated
 
     return translated or chunk
 
 
-def generate_scene_prompts(client: httpx.Client, text_chunk: str, visual_style: str, num_scenes: int = 2) -> list:
+def generate_scene_prompts(
+    client: httpx.Client,
+    text_chunk: str,
+    visual_style: str,
+    tone_key: str,
+    num_scenes: int = 2,
+) -> list:
     """
-    Uses Gemini to generate multiple distinct, high-detail cinematic English image prompts
-    for a single narration chunk so the Reel has rich visual pacing (every 3.5-5s).
+    Generates multiple distinct 2D flat-vector cartoon animation shot prompts
+    matching the reference comic-reel aesthetic and the selected Reel tone.
     """
-    quality_suffix = (
-        "vertical 9:16 composition, dramatic volumetric lighting, ultra detailed, "
-        "shallow depth of field, rich color grading, 8k photorealistic masterpiece, no text, no watermark"
-    )
+    preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
+    style_tail = f"{preset['visual_direction']}, {CARTOON_BASE_STYLE}"
+
     fallback_angles = [
-        f"Wide establishing shot, {visual_style}, atmospheric divine scenery, {quality_suffix}",
-        f"Intimate cinematic close-up, {visual_style}, golden hour glow, expressive detail, {quality_suffix}",
-        f"Dramatic low-angle perspective, {visual_style}, ethereal light rays, {quality_suffix}",
+        f"Medium-wide 2D cartoon shot, expressive Indian character in a lively everyday scene, {style_tail}",
+        f"Close-up 2D cartoon reaction shot, exaggerated facial expression and hand gesture, {style_tail}",
+        f"Dynamic two-shot 2D cartoon frame, animated conversation and storytelling pose, {style_tail}",
     ]
     fallbacks = [fallback_angles[i % len(fallback_angles)] for i in range(num_scenes)]
 
@@ -294,11 +366,12 @@ def generate_scene_prompts(client: httpx.Client, text_chunk: str, visual_style: 
         "contents": [{
             "parts": [{
                 "text": (
-                    f"Create {num_scenes} distinct, vivid English image generation prompts in the style of '{visual_style}' "
-                    f"that visually tell the story of this narration text across {num_scenes} sequential shots "
-                    f"(e.g., establishing wide shot, then close-up or evolving action). "
-                    f"Each prompt should be 25-40 words, describe rich lighting, camera angle, mood, and textures, "
-                    f"vertical 9:16 composition, strictly no text, no letters, no watermarks. "
+                    f"Create {num_scenes} distinct English 2D cartoon illustration prompts for an animated vertical Reel "
+                    f"(tone: '{preset['label']}', extra theme: '{visual_style}') that visually act out this narration "
+                    f"across {num_scenes} sequential comic shots (e.g., medium shot, then expressive close-up reaction). "
+                    f"Describe cute 2D flat-vector Indian cartoon characters with bold black outlines, clear facial expressions, "
+                    f"hand gestures, and a simple colorful background. Keep each prompt 20-35 words. "
+                    f"Strictly NO photorealism, NO 3D, NO text, NO speech bubbles, NO letters. "
                     f"Return ONLY a valid JSON array of {num_scenes} strings.\n\n"
                     f"Narration: {text_chunk}"
                 )
@@ -313,7 +386,6 @@ def generate_scene_prompts(client: httpx.Client, text_chunk: str, visual_style: 
             if res.status_code == 200:
                 data = res.json()
                 raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                # Strip markdown code fences if present
                 raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.MULTILINE).strip()
                 parsed = json.loads(raw)
                 if isinstance(parsed, list):
@@ -321,7 +393,7 @@ def generate_scene_prompts(client: httpx.Client, text_chunk: str, visual_style: 
                     if cleaned:
                         while len(cleaned) < num_scenes:
                             cleaned.append(fallbacks[len(cleaned)])
-                        return [f"{p}, {quality_suffix}" for p in cleaned[:num_scenes]]
+                        return [f"{p}, {CARTOON_BASE_STYLE}" for p in cleaned[:num_scenes]]
         except Exception:
             continue
 
@@ -329,7 +401,7 @@ def generate_scene_prompts(client: httpx.Client, text_chunk: str, visual_style: 
 
 
 def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str):
-    """Generates a sharp HD 720x1280 vertical image via Pollinations.ai with retry."""
+    """Generates a crisp HD 720x1280 2D cartoon frame via Pollinations.ai with retry."""
     encoded = urllib.parse.quote(prompt)
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
 
@@ -358,7 +430,7 @@ def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: 
 
 def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, output_clip: str):
     """
-    Renders a single HD 720x1280 animated clip with smooth Ken Burns zoom/pan motion.
+    Renders a single HD 720x1280 animated 2D cartoon clip with lively zoom/pan motion.
     Runs on one image at a time to keep RAM strictly low on Render's 512 MB free tier.
     """
     fps = 24
@@ -366,28 +438,24 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
     motion_type = clip_index % 4
 
     if motion_type == 0:
-        # Smooth slow zoom-in toward center
         zp = (
-            f"zoompan=z='min(zoom+0.0012,1.15)':"
+            f"zoompan=z='min(zoom+0.0014,1.16)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"d={frames}:s=720x1280:fps={fps}"
         )
     elif motion_type == 1:
-        # Smooth slow zoom-out from center
         zp = (
-            f"zoompan=z='if(lte(on,1),1.15,max(1.001,zoom-0.0012))':"
+            f"zoompan=z='if(lte(on,1),1.16,max(1.001,zoom-0.0014))':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"d={frames}:s=720x1280:fps={fps}"
         )
     elif motion_type == 2:
-        # Gentle pan left-to-right with subtle zoom
         zp = (
             f"zoompan=z='1.12':"
             f"x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)':"
             f"d={frames}:s=720x1280:fps={fps}"
         )
     else:
-        # Gentle pan right-to-left with subtle zoom
         zp = (
             f"zoompan=z='1.12':"
             f"x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':"
@@ -414,14 +482,21 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
     subprocess.run(cmd, check=True)
 
 
-def build_reel_video(image_paths: list, durations: list, audio_path: str, output_mp4: str, job_id: str):
+def build_reel_video(
+    image_paths: list,
+    durations: list,
+    audio_path: str,
+    output_mp4: str,
+    job_id: str,
+    transitions: list,
+):
     """
     High-quality, low-RAM Reel pipeline:
-    1. Renders each HD 720x1280 scene sequentially with Ken Burns zoom/pan motion.
-    2. Applies dynamic xfade transitions in RAM-safe batches of 3 clips (bounded ~140 MB peak RAM).
+    1. Renders each HD 720x1280 cartoon scene sequentially with Ken Burns zoom/pan motion.
+    2. Applies tone-matched xfade transitions in RAM-safe batches of 3 clips.
     3. Concatenates batches with stream copy (-c:v copy) and muxes the mastered audio.
     """
-    fade = 0.6
+    fade = 0.55
     batch_size = 3
     temp_files = []
     batch_paths = []
@@ -436,30 +511,27 @@ def build_reel_video(image_paths: list, durations: list, audio_path: str, output
             b_durs = durations[b_start:b_start + batch_size]
             batch_clips = []
 
-            # Step 1: Render each clip in this batch with Ken Burns motion
             for local_i, (img, dur) in enumerate(zip(b_imgs, b_durs)):
                 global_i = b_start + local_i
                 is_last_in_batch = local_i == len(b_imgs) - 1
-                render_dur = max(dur, 1.8) + (fade if not is_last_in_batch else 0.0)
+                render_dur = max(dur, 1.6) + (fade if not is_last_in_batch else 0.0)
                 clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{global_i}.mp4")
                 render_ken_burns_clip(img, render_dur, global_i, clip_path)
                 batch_clips.append(clip_path)
                 temp_files.append(clip_path)
 
-            # Step 2: Stitch clips inside this batch with dynamic xfade transitions
             batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
             is_first_batch = b_start == 0
             is_last_batch = (b_start + batch_size) >= total_scenes
 
             if len(batch_clips) == 1:
-                # Single clip batch: just add subtle boundary fade if multiple batches exist
                 if total_scenes > 1:
-                    single_dur = max(b_durs[0], 1.8)
+                    single_dur = max(b_durs[0], 1.6)
                     fades = []
                     if not is_first_batch:
-                        fades.append("fade=t=in:st=0:d=0.35")
+                        fades.append("fade=t=in:st=0:d=0.3")
                     if not is_last_batch:
-                        fades.append(f"fade=t=out:st={max(single_dur - 0.35, 0.5):.3f}:d=0.35")
+                        fades.append(f"fade=t=out:st={max(single_dur - 0.3, 0.5):.3f}:d=0.3")
                     vf_str = ",".join(fades) if fades else "null"
                     subprocess.run([
                         "ffmpeg", "-y", "-i", batch_clips[0],
@@ -475,10 +547,10 @@ def build_reel_video(image_paths: list, durations: list, audio_path: str, output
                     inputs.extend(["-i", cp])
 
                 filters = []
-                offset = max(b_durs[0], 1.8)
+                offset = max(b_durs[0], 1.6)
                 prev = "0:v"
                 for local_i in range(1, len(batch_clips)):
-                    trans = XFADE_TRANSITIONS[transition_counter % len(XFADE_TRANSITIONS)]
+                    trans = transitions[transition_counter % len(transitions)]
                     transition_counter += 1
                     out_label = f"xf{local_i}"
                     filters.append(
@@ -486,34 +558,30 @@ def build_reel_video(image_paths: list, durations: list, audio_path: str, output
                     )
                     prev = out_label
                     if local_i < len(batch_clips) - 1:
-                        offset += max(b_durs[local_i], 1.8)
+                        offset += max(b_durs[local_i], 1.6)
 
-                # Smooth fade between separate batches so there's never an abrupt cut
-                batch_total_dur = sum(max(d, 1.8) for d in b_durs)
+                batch_total_dur = sum(max(d, 1.6) for d in b_durs)
                 boundary_fades = []
                 if not is_first_batch:
-                    boundary_fades.append("fade=t=in:st=0:d=0.35")
+                    boundary_fades.append("fade=t=in:st=0:d=0.3")
                 if not is_last_batch:
-                    boundary_fades.append(f"fade=t=out:st={max(batch_total_dur - 0.35, 0.5):.3f}:d=0.35")
+                    boundary_fades.append(f"fade=t=out:st={max(batch_total_dur - 0.3, 0.5):.3f}:d=0.3")
 
                 if boundary_fades:
                     filters.append(f"[{prev}]{','.join(boundary_fades)},format=yuv420p[vout]")
-                    map_label = "[vout]"
                 else:
                     filters.append(f"[{prev}]format=yuv420p[vout]")
-                    map_label = "[vout]"
 
                 subprocess.run([
                     "ffmpeg", "-y",
                     *inputs,
                     "-filter_complex", ";".join(filters),
-                    "-map", map_label,
+                    "-map", "[vout]",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                     "-threads", "1", "-an",
                     batch_out,
                 ], check=True)
 
-            # Remove individual clips for this batch right away to keep disk clean
             for cp in batch_clips:
                 if os.path.exists(cp):
                     os.remove(cp)
@@ -521,7 +589,6 @@ def build_reel_video(image_paths: list, durations: list, audio_path: str, output
             batch_paths.append(batch_out)
             temp_files.append(batch_out)
 
-        # Step 3: Concat batches with stream copy + mux mastered audio
         with open(concat_file, "w", encoding="utf-8") as f:
             for bp in batch_paths:
                 f.write(f"file '{bp}'\n")
@@ -558,9 +625,15 @@ def process_job(
     bgm_db: int,
     preview: bool,
     output_format: str = "audio",
-    visual_style: str = "Cinematic Devotional",
+    visual_style: str = "2D Indian Cartoon",
+    reel_tone: str = "comedy",
 ):
     try:
+        tone_key = reel_tone.lower().strip()
+        if tone_key not in TONE_PRESETS:
+            tone_key = "solo"
+        preset = TONE_PRESETS[tone_key]
+
         JOBS[job_id]["status"] = "extracting"
         raw_text, already_in_target = extract_text(book_path, book_name, target_lang)
         chunks = chunk_text(raw_text)
@@ -579,7 +652,7 @@ def process_job(
         }
 
         full_narration = AudioSegment.empty()
-        pause = AudioSegment.silent(duration=1200)
+        pause = AudioSegment.silent(duration=preset["pause_ms"])
         image_paths = []
         scene_durations = []
 
@@ -588,11 +661,10 @@ def process_job(
                 JOBS[job_id]["current"] = idx + 1
                 text_to_speak = chunk
 
-                # Translate into target_lang unless already extracted in target_lang
                 if mode == "translate" and not already_in_target:
-                    text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers)
+                    text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers, tone_key)
 
-                # Narration via Bodhan Indic-Speak (returns 24kHz WAV)
+                # Narration via Bodhan Indic-Speak with tone-aware delivery instructions
                 tts_res = client.post(
                     "https://api.bodhan.ai/v1/audio/speech",
                     headers=headers,
@@ -600,7 +672,10 @@ def process_job(
                         "model": "indic-speak",
                         "input": text_to_speak,
                         "voice": voice,
-                        "instructions": json.dumps({"lang": target_lang}),
+                        "instructions": json.dumps({
+                            "lang": target_lang,
+                            "style": preset["voice_tone"],
+                        }),
                     },
                 )
                 tts_res.raise_for_status()
@@ -614,16 +689,13 @@ def process_job(
                 chunk_sec = (len(seg) + len(pause)) / 1000.0
                 os.remove(wav_path)
 
-                # Auto-generate multiple synced HD 9:16 scenes per chunk for dynamic Reel pacing
+                # Auto-generate multiple synced 2D cartoon frames per chunk
                 if output_format == "video":
-                    if chunk_sec >= 12.0:
-                        num_scenes = 3
-                    elif chunk_sec >= 4.0:
+                    num_scenes = max(1, min(3, int(round(chunk_sec / preset["scene_cut_sec"]))))
+                    if chunk_sec >= 4.0 and num_scenes < 2:
                         num_scenes = 2
-                    else:
-                        num_scenes = 1
 
-                    prompts = generate_scene_prompts(client, text_to_speak, visual_style, num_scenes)
+                    prompts = generate_scene_prompts(client, text_to_speak, visual_style, tone_key, num_scenes)
                     per_scene_sec = chunk_sec / len(prompts)
                     for s_idx, prompt in enumerate(prompts):
                         img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}_{s_idx}.jpg")
@@ -633,13 +705,15 @@ def process_job(
 
         JOBS[job_id]["status"] = "mixing"
         bgm = AudioSegment.from_file(bgm_path) + bgm_db
-        total_ms = len(full_narration) + 5000
+        intro_ms = 800 if tone_key in ("comedy", "sales") else 2000
+        outro_ms = 1500 if tone_key in ("comedy", "sales") else 3000
+        total_ms = len(full_narration) + intro_ms + outro_ms
         bgm_looped = (
             (bgm * ((total_ms // len(bgm)) + 1))[:total_ms]
-            .fade_in(2000)
-            .fade_out(3000)
+            .fade_in(min(intro_ms, 1500))
+            .fade_out(min(outro_ms, 2500))
         )
-        final_audio = bgm_looped.overlay(full_narration, position=2000)
+        final_audio = bgm_looped.overlay(full_narration, position=intro_ms)
 
         out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
         final_audio.export(out_mp3, format="mp3", bitrate="192k")
@@ -650,11 +724,17 @@ def process_job(
 
         if output_format == "video" and image_paths:
             JOBS[job_id]["status"] = "rendering_video"
-            # Account for 2s BGM intro and 3s BGM outro
-            scene_durations[0] += 2.0
-            scene_durations[-1] += 3.0
+            scene_durations[0] += intro_ms / 1000.0
+            scene_durations[-1] += outro_ms / 1000.0
             out_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}.mp4")
-            build_reel_video(image_paths, scene_durations, out_mp3, out_mp4, job_id)
+            build_reel_video(
+                image_paths,
+                scene_durations,
+                out_mp3,
+                out_mp4,
+                job_id,
+                preset["transitions"],
+            )
             for p in image_paths:
                 if os.path.exists(p):
                     os.remove(p)
@@ -679,7 +759,8 @@ async def create_job(
     bgm_db: int = Form(-24),
     preview: bool = Form(True),
     output_format: str = Form("audio"),
-    visual_style: str = Form("Cinematic Devotional"),
+    visual_style: str = Form("2D Indian Cartoon"),
+    reel_tone: str = Form("comedy"),
     x_passcode: str = Header(default=""),
 ):
     if x_passcode != TEAM_PASSCODE:
@@ -708,6 +789,7 @@ async def create_job(
         preview,
         output_format,
         visual_style,
+        reel_tone,
     )
     return {"job_id": job_id}
 
