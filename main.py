@@ -124,7 +124,7 @@ def process_job(
         }
 
         full_narration = AudioSegment.empty()
-        pause = AudioSegment.silent(duration=400)
+        pause = AudioSegment.silent(duration=1200)
 
         with httpx.Client(timeout=60.0) as client:
             for idx, chunk in enumerate(chunks):
