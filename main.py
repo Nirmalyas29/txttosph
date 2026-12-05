@@ -154,7 +154,47 @@ VALID_SFX_CUES = [
     "applause",
     "wow",
     "pop",
+    # Real trending clips shipped in sfx/ (added in v2)
+    "what_meme",
+    "yeah_boy",
+    "ki_kore",
 ]
+
+# Real clips the director may place mid-video, with the story moment each one fits.
+# Synthesised cues above stay available only as a fallback when a file is missing.
+REAL_SFX_GUIDE = {
+    "what_meme": "sudden absurd twist, shocking reveal, 'wait, what?' disbelief",
+    "ki_kore": "confusion or blame after a blunder/chaos, 'how did this happen / what did you do?' reaction",
+    "yeah_boy": "win, success, celebration, payoff, a big achievement or a call-to-action high",
+}
+SFX_EXTS = (".mp3", ".wav", ".ogg", ".m4a")
+SFX_MIN_GAP_MS = 6000       # never fire two effects closer than this on the timeline
+SFX_TARGET_DBFS = -19.0     # every effect is levelled to this mean loudness
+OUTRO_LAUGH_DBFS = -17.0
+_SFX_FILE_CACHE = {}
+
+
+def find_sfx_file(name: str):
+    if os.path.isdir(SFX_DIR):
+        for ext in SFX_EXTS:
+            p = os.path.join(SFX_DIR, f"{name}{ext}")
+            if os.path.exists(p):
+                return p
+    return None
+
+
+def available_real_sfx() -> dict:
+    return {k: v for k, v in REAL_SFX_GUIDE.items() if find_sfx_file(k)}
+
+
+def level_sfx(seg: AudioSegment, target_dbfs: float) -> AudioSegment:
+    """Match mean loudness, then keep peaks from clipping."""
+    if seg.dBFS == float("-inf"):
+        return seg
+    seg = seg.apply_gain(target_dbfs - seg.dBFS)
+    if seg.max_dBFS > -1.0:
+        seg = seg.apply_gain(-1.0 - seg.max_dBFS)
+    return seg
 
 
 @app.get("/")
@@ -175,6 +215,7 @@ def get_presets():
         "tones": [{"id": k, "label": v["label"]} for k, v in TONE_PRESETS.items()],
         "sfx_cues": [c for c in VALID_SFX_CUES if c != "none"],
         "custom_sfx_loaded": custom_sfx,
+        "sfx_library": [{"id": k, "use_when": v} for k, v in available_real_sfx().items()],
     }
 
 
@@ -409,7 +450,7 @@ def analyze_chunk_for_reel(
         f"Dynamic two-shot 2D cartoon frame, animated conversation and storytelling pose, {style_tail}",
     ]
     fallback_scenes = [fallback_angles[i % len(fallback_angles)] for i in range(max(num_scenes, 1))]
-    default_sfx = "pop" if (enable_sfx and tone_key in ("comedy", "sales")) else "none"
+    default_sfx = "none"
 
     result = {
         "romanized_text": text_chunk,
@@ -426,14 +467,25 @@ def analyze_chunk_for_reel(
         "Content-Type": "application/json",
     }
 
-    sfx_instruction = (
-        f'Choose the best trending Reel sound effect for this line from {VALID_SFX_CUES}. '
-        f'Use "laugh" or "rimshot" for funny jokes/punchlines, "vine_boom" or "shock" for sudden twists/savage lines, '
-        f'"bruh" or "cricket" for awkward/dumb moments, "wow" or "applause" for impressive/motivational moments, '
-        f'"pop" for quick sales/tips, or "none" if no SFX fits.'
-        if enable_sfx
-        else 'Set "sfx_cue" to "none".'
-    )
+    real = available_real_sfx()
+    if real:
+        guide = "; ".join(f'"{k}" = {v}' for k, v in real.items())
+        sfx_instruction = (
+            f'Pick a sound effect ONLY if this line clearly lands a moment that matches one of these: {guide}. '
+            f'Most lines need NO effect, so use "none" unless the match is obvious. '
+            f'Never choose "laugh" (a laugh is added automatically at the very end of the video).'
+            if enable_sfx
+            else 'Set "sfx_cue" to "none".'
+        )
+    else:
+        sfx_instruction = (
+            f'Choose the best trending Reel sound effect for this line from {VALID_SFX_CUES}. '
+            f'Use "rimshot" for punchlines, "vine_boom" or "shock" for sudden twists, '
+            f'"bruh" or "cricket" for awkward moments, "wow" or "applause" for impressive moments, '
+            f'"pop" for quick tips, or "none" if no SFX fits.'
+            if enable_sfx
+            else 'Set "sfx_cue" to "none".'
+        )
 
     scene_instruction = (
         f'Also create "scene_prompts": an array of {num_scenes} distinct English 2D cartoon illustration prompts '
@@ -472,7 +524,9 @@ def analyze_chunk_for_reel(
                         result["romanized_text"] = rom
 
                     cue = str(parsed.get("sfx_cue", "none")).strip().lower()
-                    if enable_sfx and cue in VALID_SFX_CUES:
+                    allowed = set(real) if real else set(VALID_SFX_CUES)
+                    allowed.discard("laugh")
+                    if enable_sfx and cue in allowed:
                         result["sfx_cue"] = cue
                     elif not enable_sfx:
                         result["sfx_cue"] = "none"
@@ -504,17 +558,18 @@ def get_or_generate_sfx(cue: str, max_ms: int = 2200) -> AudioSegment | None:
         return None
 
     # 1. Check custom user-provided SFX in repo's sfx/ folder
-    if os.path.isdir(SFX_DIR):
-        for ext in (".mp3", ".wav", ".ogg", ".m4a"):
-            custom_path = os.path.join(SFX_DIR, f"{cue}{ext}")
-            if os.path.exists(custom_path):
-                seg = AudioSegment.from_file(custom_path)
-                return seg[:max_ms]
+    custom_path = find_sfx_file(cue)
+    if custom_path:
+        key = (custom_path, max_ms)
+        if key not in _SFX_FILE_CACHE:
+            seg = AudioSegment.from_file(custom_path).set_channels(1)[:max_ms].fade_out(150)
+            _SFX_FILE_CACHE[key] = level_sfx(seg, SFX_TARGET_DBFS)
+        return _SFX_FILE_CACHE[key]
 
     # 2. Check synthesized cache
     cached_wav = os.path.join(SFX_CACHE_DIR, f"{cue}.wav")
     if os.path.exists(cached_wav):
-        return AudioSegment.from_wav(cached_wav)
+        return level_sfx(AudioSegment.from_wav(cached_wav), SFX_TARGET_DBFS)
 
     # 3. Synthesize recognizable built-in SFX via FFmpeg lavfi
     expr_map = {
@@ -563,7 +618,7 @@ def get_or_generate_sfx(cue: str, max_ms: int = 2200) -> AudioSegment | None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        return AudioSegment.from_wav(cached_wav)
+        return level_sfx(AudioSegment.from_wav(cached_wav), SFX_TARGET_DBFS)
     except Exception:
         return None
 
@@ -573,12 +628,11 @@ def get_outro_laugh_sfx() -> AudioSegment | None:
     Loads the signature outro laugh played at the end of every video reel.
     Checks `sfx/outro_laugh.(mp3|wav|ogg|m4a)` first, then `sfx/laugh.*`, then built-in laugh.
     """
-    if os.path.isdir(SFX_DIR):
-        for base in ("outro_laugh", "laugh"):
-            for ext in (".mp3", ".wav", ".ogg", ".m4a"):
-                p = os.path.join(SFX_DIR, f"{base}{ext}")
-                if os.path.exists(p):
-                    return AudioSegment.from_file(p)[:5000]
+    for base in ("outro_laugh", "laugh"):
+        p = find_sfx_file(base)
+        if p:
+            seg = AudioSegment.from_file(p).set_channels(1)[:5000].fade_out(250)
+            return level_sfx(seg, OUTRO_LAUGH_DBFS)
     return get_or_generate_sfx("laugh", max_ms=5000)
 
 
@@ -956,6 +1010,10 @@ def process_job(
         scene_durations = []
         chunk_timings = []
         sfx_events = []  # list of (position_ms, cue_name)
+        sfx_counts = {}
+        last_sfx_cue, last_sfx_pos = None, -10**9
+        max_per_cue = 2 if len(chunks) <= 12 else 3
+        last_idx = len(chunks) - 1
 
         with httpx.Client(timeout=60.0) as client:
             for idx, chunk in enumerate(chunks):
@@ -1005,11 +1063,24 @@ def process_job(
                 })
 
                 # If an SFX cue triggers on this punchline, give it breathing room right after speech
+                # Placement rules: skip the hook (first line) and the last line (the outro laugh owns the ending),
+                # no back-to-back repeats, minimum spacing, and a cap per effect so it never feels spammy.
                 cue = analysis["sfx_cue"]
                 effective_pause_ms = base_pause_ms
-                if use_sfx and cue != "none":
+                sfx_seg = None
+                if (
+                    use_sfx and cue != "none"
+                    and 0 < idx < last_idx
+                    and cue != last_sfx_cue
+                    and sfx_counts.get(cue, 0) < max_per_cue
+                    and (chunk_end_ms - last_sfx_pos) >= SFX_MIN_GAP_MS
+                ):
+                    sfx_seg = get_or_generate_sfx(cue)
+                if sfx_seg is not None:
                     sfx_events.append((chunk_end_ms + 80, cue))
-                    effective_pause_ms = max(base_pause_ms, 850)
+                    sfx_counts[cue] = sfx_counts.get(cue, 0) + 1
+                    last_sfx_cue, last_sfx_pos = cue, chunk_end_ms
+                    effective_pause_ms = max(base_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
 
                 full_narration += seg + AudioSegment.silent(duration=effective_pause_ms)
                 chunk_sec = (seg_ms + effective_pause_ms) / 1000.0
@@ -1052,13 +1123,13 @@ def process_job(
         for pos_ms, cue in sfx_events:
             sfx_seg = get_or_generate_sfx(cue)
             if sfx_seg is not None:
-                sfx_seg = sfx_seg - 4  # Keep punchy without overpowering narration
+                sfx_seg = sfx_seg - 2  # levelled already; small trim keeps narration clear
                 final_audio = final_audio.overlay(sfx_seg, position=min(pos_ms, max(0, len(final_audio) - 200)))
 
         # Always overlay the signature laugh sound at the end of every video reel
         if outro_laugh is not None:
             outro_pos = intro_ms + len(full_narration)
-            final_audio = final_audio.overlay(outro_laugh - 2, position=outro_pos)
+            final_audio = final_audio.overlay(outro_laugh, position=outro_pos)
 
         out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
         final_audio.export(out_mp3, format="mp3", bitrate="192k")
