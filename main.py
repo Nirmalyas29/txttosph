@@ -628,7 +628,7 @@ def get_outro_laugh_sfx() -> AudioSegment | None:
     Loads the signature outro laugh played at the end of every video reel.
     Checks `sfx/outro_laugh.(mp3|wav|ogg|m4a)` first, then `sfx/laugh.*`, then built-in laugh.
     """
-    for base in ("outro_laugh", "laugh"):
+    for base in ("outro_laugh_adult", "outro_laugh", "laugh"):
         p = find_sfx_file(base)
         if p:
             seg = AudioSegment.from_file(p).set_channels(1)[:5000].fade_out(250)
