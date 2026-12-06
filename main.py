@@ -1,1106 +1,170 @@
+"""Indic Book-to-AudioStory & Animated Reel backend (FastAPI).
+
+Entry point is unchanged (`uvicorn main:app`). The heavy lifting lives in:
+  config.py    settings and presets        store.py     job store (swap for Redis later)
+  textproc.py  extract / chunk / dialogue  providers.py Bodhan, Gemini, Pollinations connectors
+  sound.py     SFX, music, narration, mix  video.py     captions + animation
+  pipeline.py  the job itself
+"""
+import hmac
 import os
-import re
-import gc
-import json
-import uuid
+import threading
 import time
-import random
-import shutil
-import difflib
-import tempfile
-import subprocess
-import urllib.parse
-import httpx
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Header
+import uuid
+from typing import Optional
+
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydub import AudioSegment
 
-app = FastAPI(title="Indic Book-to-AudioStory & Animated Reel Backend")
+import sound
+from config import (
+    ALLOWED_ORIGINS,
+    BGM_EXTENSIONS,
+    BOOK_EXTENSIONS,
+    EMOTION_PROFILES,
+    JOB_TTL_MINUTES,
+    MAX_UPLOAD_MB,
+    MUSIC_PRESETS,
+    OUTPUT_DIR,
+    RATE_LIMIT_PER_HOUR,
+    TEAM_PASSCODE,
+    TONE_PRESETS,
+    VALID_SFX_CUES,
+    VISUAL_STYLE_PRESETS,
+)
+from pipeline import process_job
+from store import InMemoryJobStore, public_view, remove_job_files
+
+SERVICE_NAME = "Indic Book-to-AudioStory & Animated Reel Backend"
+VERSION = "2.0.0"
+
+app = FastAPI(title=SERVICE_NAME, version=VERSION)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-BODHAN_API_KEY = os.getenv("BODHAN_API_KEY", "")
-BODHAN_TRANSLATE_KEY = os.getenv("BODHAN_TRANSLATE_KEY", "")
-TEAM_PASSCODE = os.getenv("TEAM_PASSCODE", "myteam123")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
+# Swap this one line for a Redis-backed store when you scale out.
+store = InMemoryJobStore(ttl_seconds=JOB_TTL_MINUTES * 60)
 
-JOBS = {}  # In-memory job tracker (swap with Upstash Redis when scaling)
-OUTPUT_DIR = tempfile.mkdtemp(prefix="audiostory_")
-SFX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")
-SFX_CACHE_DIR = os.path.join(OUTPUT_DIR, "sfx_cache")
-os.makedirs(SFX_CACHE_DIR, exist_ok=True)
-
-LANG_NAMES = {
-    "hi": "Hindi",
-    "bn": "Bengali",
-    "ta": "Tamil",
-    "te": "Telugu",
-    "mr": "Marathi",
-    "gu": "Gujarati",
-    "kn": "Kannada",
-    "ml": "Malayalam",
-    "pa": "Punjabi",
-    "or": "Odia",
-    "as": "Assamese",
-    "ur": "Urdu",
-    "en": "English",
-    "sa": "Sanskrit",
-}
-
-LANG_JSON_KEYS = {
-    "hi": ["hindi", "hi"],
-    "bn": ["bengali", "bangla", "bn"],
-    "ta": ["tamil", "ta"],
-    "te": ["telugu", "te"],
-    "mr": ["marathi", "mr"],
-    "gu": ["gujarati", "gu"],
-    "kn": ["kannada", "kn"],
-    "ml": ["malayalam", "ml"],
-    "pa": ["punjabi", "pa"],
-    "or": ["odia", "oriya", "or"],
-    "as": ["assamese", "as"],
-    "ur": ["urdu", "ur"],
-    "en": ["english", "en"],
-    "sa": ["sanskrit", "sa"],
-}
-
-# Locked 2D Indian Cartoon / Comic Reel visual style
-CARTOON_BASE_STYLE = (
-    "2D flat vector cartoon animation illustration, bold clean black ink outlines, "
-    "vibrant flat cel-shaded colors, expressive cute Indian cartoon characters with "
-    "clean stylized faces and rosy cheeks, relatable everyday Indian background, "
-    "modern Instagram animated comic reel style, vertical 9:16 composition, "
-    "strictly no text, no speech bubbles, no letters, no watermark, not 3D, not photorealistic"
-)
-
-TONE_PRESETS = {
-    "comedy": {
-        "label": "Comedy / Skit",
-        "pause_ms": 380,
-        "voice_tone": "playful, witty, expressive conversational comedy delivery with punchy timing",
-        "visual_direction": (
-            "funny exaggerated cartoon facial expressions, playful Indian household or street comedy skit, "
-            "lively character reactions, bright cheerful flat colors"
-        ),
-        "transitions": ["slideup", "smoothleft", "wiperight", "smoothright", "wipeleft"],
-        "scene_cut_sec": 3.5,
-        "default_sfx_allowed": True,
-    },
-    "solo": {
-        "label": "Solo Storytelling",
-        "pause_ms": 600,
-        "voice_tone": "warm, relatable, engaging solo storyteller speaking directly to the viewer",
-        "visual_direction": (
-            "relatable solo Indian cartoon narrator character with expressive gestures, "
-            "cozy everyday backdrop, clean storytelling frames"
-        ),
-        "transitions": ["smoothleft", "dissolve", "smoothright", "fade", "slideup"],
-        "scene_cut_sec": 4.5,
-        "default_sfx_allowed": True,
-    },
-    "motivational": {
-        "label": "Motivational",
-        "pause_ms": 650,
-        "voice_tone": "confident, inspiring, energetic motivational speaker with clear emphasis",
-        "visual_direction": (
-            "inspiring determined Indian cartoon character, warm sunrise or spotlight backdrop, "
-            "uplifting bold poses, vibrant energetic color palette"
-        ),
-        "transitions": ["slideup", "circleopen", "smoothleft", "dissolve", "wiperight"],
-        "scene_cut_sec": 4.0,
-        "default_sfx_allowed": True,
-    },
-    "sales": {
-        "label": "Sales / Promo",
-        "pause_ms": 400,
-        "voice_tone": "crisp, enthusiastic, persuasive, friendly high-energy commercial presenter",
-        "visual_direction": (
-            "energetic confident Indian cartoon presenter, clean vibrant commercial illustration, "
-            "eye-catching props and happy customer reactions, crisp modern flat vector art"
-        ),
-        "transitions": ["wiperight", "slideup", "smoothleft", "circleopen", "wipeleft"],
-        "scene_cut_sec": 3.5,
-        "default_sfx_allowed": True,
-    },
-    "devotional": {
-        "label": "Devotional",
-        "pause_ms": 1000,
-        "voice_tone": "calm, serene, respectful, soothing devotional narration",
-        "visual_direction": (
-            "peaceful 2D illustrated Indian mythological and devotional cartoon art, "
-            "soft golden glow, serene temple or nature scenery, clean gentle outlines"
-        ),
-        "transitions": ["dissolve", "fade", "smoothleft", "smoothright"],
-        "scene_cut_sec": 5.0,
-        "default_sfx_allowed": False,
-    },
-}
-
-VALID_SFX_CUES = [
-    "none",
-    "laugh",
-    "vine_boom",
-    "shock",
-    "bruh",
-    "cricket",
-    "rimshot",
-    "applause",
-    "wow",
-    "pop",
-]
+_rate_lock = threading.Lock()
+_rate_hits: dict = {}
 
 
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(ip: str) -> None:
+    if RATE_LIMIT_PER_HOUR <= 0:
+        return
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(ip, []) if now - t < 3600]
+        if len(hits) >= RATE_LIMIT_PER_HOUR:
+            raise HTTPException(status_code=429, detail="Too many jobs submitted. Please try again later.")
+        hits.append(now)
+        _rate_hits[ip] = hits
+
+
+def _require_passcode(x_passcode: str) -> None:
+    if not TEAM_PASSCODE:
+        raise HTTPException(
+            status_code=503,
+            detail="Server is not configured: set the TEAM_PASSCODE environment variable.",
+        )
+    if not hmac.compare_digest(x_passcode.encode("utf-8"), TEAM_PASSCODE.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+
+
+def _save_upload(upload: UploadFile, dest: str, allowed_exts: tuple, label: str) -> str:
+    """Validate extension and size, stream to disk under a server-chosen name."""
+    ext = os.path.splitext(os.path.basename(upload.filename or ""))[1].lower()
+    if ext not in allowed_exts:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported {label} file type '{ext or 'none'}'. Allowed: {', '.join(allowed_exts)}.",
+        )
+    limit = MAX_UPLOAD_MB * 1024 * 1024
+    written = 0
+    path = f"{dest}{ext}"
+    try:
+        with open(path, "wb") as out:
+            while True:
+                block = upload.file.read(1024 * 1024)
+                if not block:
+                    break
+                written += len(block)
+                if written > limit:
+                    raise HTTPException(
+                        status_code=413, detail=f"The {label} file is larger than {MAX_UPLOAD_MB} MB."
+                    )
+                out.write(block)
+    except Exception:
+        if os.path.exists(path):
+            os.remove(path)
+        raise
+    if written == 0:
+        os.remove(path)
+        raise HTTPException(status_code=400, detail=f"The {label} file is empty.")
+    return path
+
+
+def _janitor():
+    """Deletes finished jobs (and their files) once they pass the TTL."""
+    while True:
+        time.sleep(300)
+        try:
+            for jid in store.expired_ids():
+                remove_job_files(store.delete(jid))
+        except Exception:
+            pass
+
+
+@app.on_event("startup")
+def _start_janitor():
+    threading.Thread(target=_janitor, daemon=True, name="job-janitor").start()
+
+
+# --------------------------------------------------------------------------- #
+# Routes
+# --------------------------------------------------------------------------- #
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "Indic Book-to-AudioStory & Animated Reel Backend"}
+    return {"status": "ok", "service": SERVICE_NAME, "version": VERSION, "configured": bool(TEAM_PASSCODE)}
 
 
 @app.get("/api/presets")
 def get_presets():
-    custom_sfx = []
-    if os.path.isdir(SFX_DIR):
-        custom_sfx = sorted([
-            os.path.splitext(f)[0]
-            for f in os.listdir(SFX_DIR)
-            if f.lower().endswith((".mp3", ".wav", ".ogg", ".m4a"))
-        ])
     return {
-        "tones": [{"id": k, "label": v["label"]} for k, v in TONE_PRESETS.items()],
+        "tones": [{"id": "auto", "label": "Auto-detect from script"}]
+        + [{"id": k, "label": v["label"]} for k, v in TONE_PRESETS.items()],
         "sfx_cues": [c for c in VALID_SFX_CUES if c != "none"],
-        "custom_sfx_loaded": custom_sfx,
+        "custom_sfx_loaded": sound.list_custom_sfx(),
+        "music_presets": MUSIC_PRESETS,
+        "emotions": list(EMOTION_PROFILES.keys()),
+        "visual_styles": list(VISUAL_STYLE_PRESETS.keys()),
+        "limits": {"max_upload_mb": MAX_UPLOAD_MB, "job_ttl_minutes": JOB_TTL_MINUTES},
     }
-
-
-def extract_text(file_path: str, filename: str, target_lang: str = "hi"):
-    """
-    Extracts source text from .json, .txt, .pdf, or .epub.
-    Returns (text, already_in_target_lang).
-    For multi-language verse JSONs, extracts ONLY the target language if present,
-    otherwise extracts a single source field (never mixing Sanskrit + Hindi together).
-    """
-    ext = os.path.splitext(filename)[1].lower()
-    if ext == ".json":
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        if isinstance(data, dict) and "verses" in data:
-            verses = data["verses"]
-            target_keys = LANG_JSON_KEYS.get(target_lang, [target_lang])
-
-            target_lines = []
-            for v in verses:
-                if not isinstance(v, dict):
-                    continue
-                for k in target_keys:
-                    if v.get(k) and isinstance(v[k], str) and v[k].strip():
-                        target_lines.append(v[k].strip())
-                        break
-            if target_lines:
-                return "\n||BREAK||\n".join(target_lines), True
-
-            source_lines = []
-            preferred_sources = ["hindi", "english", "sanskrit", "text", "content", "verse"]
-            for v in verses:
-                if not isinstance(v, dict):
-                    continue
-                picked = None
-                for k in preferred_sources:
-                    if v.get(k) and isinstance(v[k], str) and v[k].strip():
-                        picked = v[k].strip()
-                        break
-                if not picked:
-                    for val in v.values():
-                        if isinstance(val, str) and val.strip():
-                            picked = val.strip()
-                            break
-                if picked:
-                    source_lines.append(picked)
-            return "\n||BREAK||\n".join(source_lines), False
-
-        def walk(obj):
-            if isinstance(obj, str):
-                return [obj]
-            if isinstance(obj, list):
-                return [s for x in obj for s in walk(x)]
-            if isinstance(obj, dict):
-                return [s for v in obj.values() for s in walk(v)]
-            return []
-
-        return "\n".join(walk(data)), False
-    elif ext == ".txt":
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            return f.read(), False
-    elif ext == ".pdf":
-        import fitz
-        doc = fitz.open(file_path)
-        text = "\n".join(p.get_text("text") for p in doc)
-        doc.close()
-        return text, False
-    elif ext == ".epub":
-        import ebooklib
-        from ebooklib import epub
-        from bs4 import BeautifulSoup
-        book = epub.read_epub(file_path)
-        return (
-            "\n".join(
-                BeautifulSoup(i.get_content(), "html.parser").get_text("\n")
-                for i in book.get_items()
-                if i.get_type() == ebooklib.ITEM_DOCUMENT
-            ),
-            False,
-        )
-    raise ValueError("Unsupported format. Use .json, .txt, .pdf, or .epub")
-
-
-def chunk_text(text: str, max_chars: int = 220):
-    blocks = text.split("||BREAK||")
-    chunks = []
-    for block in blocks:
-        segments = re.split(r'(?<=[।॥.?!])\s+|\n+', block)
-        cur = ""
-        for seg in segments:
-            seg = seg.strip()
-            if not seg:
-                continue
-            if len(cur) + len(seg) + 1 <= max_chars:
-                cur = f"{cur} {seg}".strip()
-            else:
-                if cur:
-                    chunks.append(cur)
-                cur = seg[:max_chars]
-        if cur:
-            chunks.append(cur)
-    return chunks
-
-
-def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: str, tone_key: str) -> str:
-    """Translates any source language into natural, spoken target language matching the chosen Reel tone."""
-    if not GEMINI_API_KEY:
-        return ""
-
-    lang_name = LANG_NAMES.get(target_lang, target_lang)
-    preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
-    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
-    headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "contents": [{
-            "parts": [{
-                "text": (
-                    f"Translate the following text accurately into natural, spoken {lang_name} "
-                    f"with a {preset['voice_tone']}. "
-                    f"Output ONLY the translated {lang_name} text in {lang_name} script. "
-                    f"Do NOT include the original source language, Sanskrit text, transliteration, quotes, or explanations.\n\n"
-                    f"Text: {text_chunk}"
-                )
-            }]
-        }]
-    }
-
-    for model in models:
-        try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            res = client.post(url, headers=headers, json=payload, timeout=30.0)
-            if res.status_code == 200:
-                data = res.json()
-                translated = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                if translated:
-                    return translated
-        except Exception:
-            continue
-
-    return ""
-
-
-def translate_chunk(client: httpx.Client, chunk: str, target_lang: str, translate_headers: dict, tone_key: str) -> str:
-    """
-    Translates chunk into target_lang so ONLY the target language is narrated.
-    Uses Bodhan Indic-Translate first, and automatically falls back to Gemini if
-    Bodhan returns unchanged text (e.g., Devanagari Sanskrit -> Hindi) or errors out.
-    """
-    translated = ""
-    try:
-        t_res = client.post(
-            "https://api.bodhan.ai/v1/chat/completions",
-            headers=translate_headers,
-            json={
-                "model": "indic-translate",
-                "messages": [{"role": "user", "content": chunk}],
-                "target_language_code": target_lang,
-            },
-        )
-        t_res.raise_for_status()
-        t_data = t_res.json()
-        translated = (
-            t_data.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", "")
-            .strip()
-        )
-    except Exception:
-        translated = ""
-
-    similarity = difflib.SequenceMatcher(None, chunk.strip(), translated.strip()).ratio() if translated else 1.0
-    if not translated or similarity > 0.72:
-        gemini_translated = translate_with_gemini(client, chunk, target_lang, tone_key)
-        if gemini_translated:
-            return gemini_translated
-
-    return translated or chunk
-
-
-def synthesize_bodhan_tts(client: httpx.Client, text_to_speak: str, voice: str, target_lang: str, headers: dict) -> bytes:
-    """Calls Bodhan Indic-Speak with clean {"lang": target_lang} instructions and automatic retry."""
-    last_err = None
-    payload = {
-        "model": "indic-speak",
-        "input": text_to_speak,
-        "voice": voice,
-        "instructions": json.dumps({"lang": target_lang}),
-    }
-    for attempt in range(3):
-        try:
-            tts_res = client.post(
-                "https://api.bodhan.ai/v1/audio/speech",
-                headers=headers,
-                json=payload,
-            )
-            tts_res.raise_for_status()
-            return tts_res.content
-        except Exception as e:
-            last_err = e
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-    raise last_err
-
-
-def analyze_chunk_for_reel(
-    client: httpx.Client,
-    text_chunk: str,
-    target_lang: str,
-    visual_style: str,
-    tone_key: str,
-    num_scenes: int,
-    want_video: bool,
-    enable_sfx: bool,
-) -> dict:
-    """
-    Single Gemini call per chunk that returns:
-    1. romanized_text: Spoken words written in English letters (e.g., "Pura packet tod do") for SRT/burned captions.
-    2. sfx_cue: Script-aware sound effect ("laugh", "vine_boom", "shock", "bruh", "cricket", "rimshot", "applause", "wow", "pop", or "none").
-    3. scene_prompts: List of 2D cartoon illustration prompts (if want_video is True).
-    """
-    preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
-    lang_name = LANG_NAMES.get(target_lang, target_lang)
-    style_tail = f"{preset['visual_direction']}, {CARTOON_BASE_STYLE}"
-
-    fallback_angles = [
-        f"Medium-wide 2D cartoon shot, expressive Indian character in a lively everyday scene, {style_tail}",
-        f"Close-up 2D cartoon reaction shot, exaggerated facial expression and hand gesture, {style_tail}",
-        f"Dynamic two-shot 2D cartoon frame, animated conversation and storytelling pose, {style_tail}",
-    ]
-    fallback_scenes = [fallback_angles[i % len(fallback_angles)] for i in range(max(num_scenes, 1))]
-    default_sfx = "pop" if (enable_sfx and tone_key in ("comedy", "sales")) else "none"
-
-    result = {
-        "romanized_text": text_chunk,
-        "sfx_cue": default_sfx,
-        "scene_prompts": fallback_scenes if want_video else [],
-    }
-
-    if not GEMINI_API_KEY:
-        return result
-
-    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
-    headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
-        "Content-Type": "application/json",
-    }
-
-    sfx_instruction = (
-        f'Choose the best trending Reel sound effect for this line from {VALID_SFX_CUES}. '
-        f'Use "laugh" or "rimshot" for funny jokes/punchlines, "vine_boom" or "shock" for sudden twists/savage lines, '
-        f'"bruh" or "cricket" for awkward/dumb moments, "wow" or "applause" for impressive/motivational moments, '
-        f'"pop" for quick sales/tips, or "none" if no SFX fits.'
-        if enable_sfx
-        else 'Set "sfx_cue" to "none".'
-    )
-
-    scene_instruction = (
-        f'Also create "scene_prompts": an array of {num_scenes} distinct English 2D cartoon illustration prompts '
-        f'(tone: "{preset["label"]}", theme: "{visual_style}") acting out this narration across {num_scenes} sequential shots '
-        f'(e.g., medium shot then expressive close-up reaction). Cute 2D flat-vector Indian cartoon characters, bold black outlines, '
-        f'clear expressions, colorful simple background, 20-35 words each, strictly NO photorealism, NO 3D, NO text/letters.'
-        if want_video
-        else 'Set "scene_prompts" to [].'
-    )
-
-    prompt_text = (
-        f'Analyze this spoken {lang_name} Reel narration line and return ONLY a valid JSON object with keys '
-        f'"romanized_text", "sfx_cue", and "scene_prompts".\n'
-        f'1. "romanized_text": Transliterate the EXACT spoken {lang_name} words into casual English letters (Hinglish/Romanized script) '
-        f'so viewers read the {lang_name} words in English letters (example: "पूरा पैकेट तोड़ दो" -> "Pura packet tod do"). '
-        f'Do NOT translate into English meaning—keep the exact spoken {lang_name} words in English letters.\n'
-        f'2. "sfx_cue": {sfx_instruction}\n'
-        f'3. {scene_instruction}\n\n'
-        f'Spoken narration: {text_chunk}'
-    )
-
-    payload = {"contents": [{"parts": [{"text": prompt_text}]}]}
-
-    for model in models:
-        try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            res = client.post(url, headers=headers, json=payload, timeout=30.0)
-            if res.status_code == 200:
-                data = res.json()
-                raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.MULTILINE).strip()
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    rom = str(parsed.get("romanized_text", "")).strip()
-                    if rom:
-                        result["romanized_text"] = rom
-
-                    cue = str(parsed.get("sfx_cue", "none")).strip().lower()
-                    if enable_sfx and cue in VALID_SFX_CUES:
-                        result["sfx_cue"] = cue
-                    elif not enable_sfx:
-                        result["sfx_cue"] = "none"
-
-                    if want_video and isinstance(parsed.get("scene_prompts"), list):
-                        cleaned = [str(p).strip() for p in parsed["scene_prompts"] if str(p).strip()]
-                        if cleaned:
-                            while len(cleaned) < num_scenes:
-                                cleaned.append(fallback_scenes[len(cleaned)])
-                            result["scene_prompts"] = [
-                                f"{p}, {CARTOON_BASE_STYLE}" for p in cleaned[:num_scenes]
-                            ]
-                    return result
-        except Exception:
-            continue
-
-    return result
-
-
-def get_or_generate_sfx(cue: str, max_ms: int = 2200) -> AudioSegment | None:
-    """
-    Loads a sound effect for the given cue:
-    1. First checks your repo's `sfx/` folder (e.g., `sfx/outro_laugh.mp3`, `sfx/laugh.mp3`, `sfx/vine_boom.mp3`).
-       Drop any trending Indian meme MP3s/WAVs into `sfx/` and they will automatically be used!
-    2. Otherwise synthesizes a crisp, punchy built-in sound effect with FFmpeg (cached per session).
-    """
-    cue = (cue or "none").lower().strip()
-    if cue == "none":
-        return None
-
-    # 1. Check custom user-provided SFX in repo's sfx/ folder
-    if os.path.isdir(SFX_DIR):
-        for ext in (".mp3", ".wav", ".ogg", ".m4a"):
-            custom_path = os.path.join(SFX_DIR, f"{cue}{ext}")
-            if os.path.exists(custom_path):
-                seg = AudioSegment.from_file(custom_path)
-                return seg[:max_ms]
-
-    # 2. Check synthesized cache
-    cached_wav = os.path.join(SFX_CACHE_DIR, f"{cue}.wav")
-    if os.path.exists(cached_wav):
-        return AudioSegment.from_wav(cached_wav)
-
-    # 3. Synthesize recognizable built-in SFX via FFmpeg lavfi
-    expr_map = {
-        "vine_boom": (
-            "aevalsrc='0.9*sin(2*PI*(95*exp(-3.2*t)+32)*t)*exp(-3.5*t)"
-            "+0.25*sin(2*PI*45*t)*exp(-4*t)':s=24000:d=1.0"
-        ),
-        "shock": (
-            "aevalsrc='0.45*(sin(2*PI*220*t)+sin(2*PI*311*t)+sin(2*PI*466*t)+sin(2*PI*622*t))"
-            "*exp(-2.8*t)':s=24000:d=1.1"
-        ),
-        "laugh": (
-            "aevalsrc='0.55*sin(2*PI*(420-80*t+65*sin(2*PI*7.5*t))*t)"
-            "*abs(sin(2*PI*3.8*t))*exp(-1.1*t)':s=24000:d=1.25"
-        ),
-        "bruh": (
-            "aevalsrc='0.75*sin(2*PI*(190-95*t)*t)*exp(-2.0*t)"
-            "+0.2*sin(2*PI*(380-190*t)*t)*exp(-2.6*t)':s=24000:d=0.85"
-        ),
-        "cricket": (
-            "aevalsrc='0.35*sin(2*PI*4200*t)*gt(sin(2*PI*18*t),0)"
-            "*gt(sin(2*PI*2.2*t),0.2)*exp(-0.6*t)':s=24000:d=1.3"
-        ),
-        "rimshot": (
-            "aevalsrc='0.7*sin(2*PI*160*exp(-12*t)*t)*exp(-14*t)*lt(t,0.18)"
-            "+0.7*sin(2*PI*120*exp(-10*(t-0.22))*(t-0.22))*exp(-12*(t-0.22))*between(t,0.22,0.42)"
-            "+0.35*(random(0)*2-1)*exp(-5*(t-0.46))*gt(t,0.46)':s=24000:d=1.0"
-        ),
-        "applause": (
-            "aevalsrc='0.35*(random(0)*2-1)*(0.5+0.5*sin(2*PI*11*t))*exp(-1.2*t)':s=24000:d=1.3"
-        ),
-        "wow": (
-            "aevalsrc='0.5*(sin(2*PI*(330+220*sin(2*PI*0.7*t))*t)"
-            "+0.5*sin(2*PI*(660+440*sin(2*PI*0.7*t))*t))*exp(-1.8*t)':s=24000:d=0.95"
-        ),
-        "pop": (
-            "aevalsrc='0.8*sin(2*PI*(320+900*t)*t)*exp(-18*t)':s=24000:d=0.22"
-        ),
-    }
-
-    lavfi = expr_map.get(cue, expr_map["pop"])
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-f", "lavfi", "-i", lavfi, "-ar", "24000", "-ac", "1", cached_wav],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return AudioSegment.from_wav(cached_wav)
-    except Exception:
-        return None
-
-
-def get_outro_laugh_sfx() -> AudioSegment | None:
-    """
-    Loads the signature outro laugh played at the end of every video reel.
-    Checks `sfx/outro_laugh.(mp3|wav|ogg|m4a)` first, then `sfx/laugh.*`, then built-in laugh.
-    """
-    if os.path.isdir(SFX_DIR):
-        for base in ("outro_laugh", "laugh"):
-            for ext in (".mp3", ".wav", ".ogg", ".m4a"):
-                p = os.path.join(SFX_DIR, f"{base}{ext}")
-                if os.path.exists(p):
-                    return AudioSegment.from_file(p)[:5000]
-    return get_or_generate_sfx("laugh", max_ms=5000)
-
-
-def format_srt_time(ms: int) -> str:
-    ms = max(0, int(ms))
-    hours = ms // 3600000
-    ms %= 3600000
-    minutes = ms // 60000
-    ms %= 60000
-    seconds = ms // 1000
-    millis = ms % 1000
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
-
-
-def format_ass_time(ms: int) -> str:
-    ms = max(0, int(ms))
-    hours = ms // 3600000
-    ms %= 3600000
-    minutes = ms // 60000
-    ms %= 60000
-    seconds = ms // 1000
-    centis = (ms % 1000) // 10
-    return f"{hours}:{minutes:02d}:{seconds:02d}.{centis:02d}"
-
-
-def build_subtitle_entries(chunk_timings: list, max_words_per_caption: int = 4) -> list:
-    """
-    Splits each chunk's Romanized (Hinglish) text into punchy 3-4 word Reel captions
-    and distributes each chunk's exact spoken millisecond duration proportionally.
-    """
-    entries = []
-    for item in chunk_timings:
-        text = re.sub(r'\s+', ' ', item["text"]).strip()
-        start_ms = item["start_ms"]
-        end_ms = item["end_ms"]
-        dur_ms = max(end_ms - start_ms, 300)
-
-        words = text.split(" ")
-        if not words or not text:
-            continue
-
-        groups = []
-        for i in range(0, len(words), max_words_per_caption):
-            groups.append(" ".join(words[i:i + max_words_per_caption]))
-
-        total_chars = sum(max(len(g), 1) for g in groups)
-        cursor = start_ms
-        for idx, grp in enumerate(groups):
-            if idx == len(groups) - 1:
-                seg_end = end_ms
-            else:
-                share = int(dur_ms * (max(len(grp), 1) / total_chars))
-                seg_end = min(end_ms, cursor + max(share, 250))
-            entries.append({
-                "start_ms": cursor,
-                "end_ms": max(seg_end, cursor + 200),
-                "text": grp,
-            })
-            cursor = seg_end
-    return entries
-
-
-def write_srt_and_ass(entries: list, srt_path: str, ass_path: str):
-    """Writes both a standard downloadable .srt file and a styled 720x1280 Reel .ass file."""
-    with open(srt_path, "w", encoding="utf-8") as f:
-        for i, e in enumerate(entries, start=1):
-            f.write(f"{i}\n")
-            f.write(f"{format_srt_time(e['start_ms'])} --> {format_srt_time(e['end_ms'])}\n")
-            f.write(f"{e['text']}\n\n")
-
-    ass_header = """[Script Info]
-ScriptType: v4.00+
-PlayResX: 720
-PlayResY: 1280
-WrapStyle: 2
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: ReelCap,DejaVu Sans,48,&H0000FFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,4,2,2,45,45,210,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    with open(ass_path, "w", encoding="utf-8") as f:
-        f.write(ass_header)
-        for e in entries:
-            safe_txt = e["text"].replace("{", "(").replace("}", ")").replace("\n", "\\N")
-            f.write(
-                f"Dialogue: 0,{format_ass_time(e['start_ms'])},{format_ass_time(e['end_ms'])},ReelCap,,0,0,0,,{safe_txt}\n"
-            )
-
-
-def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str):
-    """Generates a crisp HD 720x1280 2D cartoon frame via Pollinations.ai with retry."""
-    encoded = urllib.parse.quote(prompt)
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
-
-    last_err = None
-    for attempt in range(2):
-        seed = random.randint(1000, 999999)
-        url = (
-            f"https://gen.pollinations.ai/image/{encoded}"
-            f"?model=flux&width=720&height=1280&nologo=true&enhance=true&seed={seed}"
-        )
-        try:
-            res = client.get(url, headers=headers, timeout=90.0)
-            res.raise_for_status()
-            if len(res.content) > 2000:
-                with open(output_path, "wb") as f:
-                    f.write(res.content)
-                return
-        except Exception as e:
-            last_err = e
-            continue
-
-    if last_err:
-        raise last_err
-    raise RuntimeError("Pollinations returned an empty image")
-
-
-def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, output_clip: str):
-    """Renders a single HD 720x1280 animated 2D cartoon clip with lively zoom/pan motion."""
-    fps = 24
-    frames = max(int(round(duration * fps)), fps)
-    motion_type = clip_index % 4
-
-    if motion_type == 0:
-        zp = (
-            f"zoompan=z='min(zoom+0.0014,1.16)':"
-            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
-    elif motion_type == 1:
-        zp = (
-            f"zoompan=z='if(lte(on,1),1.16,max(1.001,zoom-0.0014))':"
-            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
-    elif motion_type == 2:
-        zp = (
-            f"zoompan=z='1.12':"
-            f"x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
-    else:
-        zp = (
-            f"zoompan=z='1.12':"
-            f"x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=720x1280:fps={fps}"
-        )
-
-    vf = (
-        f"scale=864:1536:force_original_aspect_ratio=increase,"
-        f"crop=864:1536,{zp},format=yuv420p"
-    )
-
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", img_path,
-        "-vf", vf,
-        "-t", f"{duration:.3f}",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "22",
-        "-threads", "1",
-        "-an",
-        output_clip,
-    ]
-    subprocess.run(cmd, check=True)
-
-
-def build_reel_video(
-    image_paths: list,
-    durations: list,
-    audio_path: str,
-    output_mp4: str,
-    job_id: str,
-    transitions: list,
-    ass_path: str | None = None,
-):
-    """
-    High-quality, low-RAM Reel pipeline:
-    1. Renders each HD 720x1280 cartoon scene sequentially with Ken Burns zoom/pan motion.
-    2. Applies tone-matched xfade transitions in RAM-safe batches of 3 clips.
-    3. Concatenates batches, muxes mastered audio + SFX + outro laugh, and burns synced Hinglish Reel captions.
-    """
-    fade = 0.55
-    batch_size = 3
-    temp_files = []
-    batch_paths = []
-    concat_file = os.path.join(OUTPUT_DIR, f"{job_id}_concat.txt")
-    stitched_no_sub = os.path.join(OUTPUT_DIR, f"{job_id}_nosub.mp4")
-
-    try:
-        total_scenes = len(image_paths)
-        transition_counter = 0
-
-        for b_start in range(0, total_scenes, batch_size):
-            b_imgs = image_paths[b_start:b_start + batch_size]
-            b_durs = durations[b_start:b_start + batch_size]
-            batch_clips = []
-
-            for local_i, (img, dur) in enumerate(zip(b_imgs, b_durs)):
-                global_i = b_start + local_i
-                is_last_in_batch = local_i == len(b_imgs) - 1
-                render_dur = max(dur, 1.6) + (fade if not is_last_in_batch else 0.0)
-                clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{global_i}.mp4")
-                render_ken_burns_clip(img, render_dur, global_i, clip_path)
-                batch_clips.append(clip_path)
-                temp_files.append(clip_path)
-
-            batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
-            is_first_batch = b_start == 0
-            is_last_batch = (b_start + batch_size) >= total_scenes
-
-            if len(batch_clips) == 1:
-                if total_scenes > 1:
-                    single_dur = max(b_durs[0], 1.6)
-                    fades = []
-                    if not is_first_batch:
-                        fades.append("fade=t=in:st=0:d=0.3")
-                    if not is_last_batch:
-                        fades.append(f"fade=t=out:st={max(single_dur - 0.3, 0.5):.3f}:d=0.3")
-                    vf_str = ",".join(fades) if fades else "null"
-                    subprocess.run([
-                        "ffmpeg", "-y", "-i", batch_clips[0],
-                        "-vf", vf_str,
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                        "-threads", "1", "-an", batch_out,
-                    ], check=True)
-                else:
-                    shutil.copyfile(batch_clips[0], batch_out)
-            else:
-                inputs = []
-                for cp in batch_clips:
-                    inputs.extend(["-i", cp])
-
-                filters = []
-                offset = max(b_durs[0], 1.6)
-                prev = "0:v"
-                for local_i in range(1, len(batch_clips)):
-                    trans = transitions[transition_counter % len(transitions)]
-                    transition_counter += 1
-                    out_label = f"xf{local_i}"
-                    filters.append(
-                        f"[{prev}][{local_i}:v]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[{out_label}]"
-                    )
-                    prev = out_label
-                    if local_i < len(batch_clips) - 1:
-                        offset += max(b_durs[local_i], 1.6)
-
-                batch_total_dur = sum(max(d, 1.6) for d in b_durs)
-                boundary_fades = []
-                if not is_first_batch:
-                    boundary_fades.append("fade=t=in:st=0:d=0.3")
-                if not is_last_batch:
-                    boundary_fades.append(f"fade=t=out:st={max(batch_total_dur - 0.3, 0.5):.3f}:d=0.3")
-
-                if boundary_fades:
-                    filters.append(f"[{prev}]{','.join(boundary_fades)},format=yuv420p[vout]")
-                else:
-                    filters.append(f"[{prev}]format=yuv420p[vout]")
-
-                subprocess.run([
-                    "ffmpeg", "-y",
-                    *inputs,
-                    "-filter_complex", ";".join(filters),
-                    "-map", "[vout]",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                    "-threads", "1", "-an",
-                    batch_out,
-                ], check=True)
-
-            for cp in batch_clips:
-                if os.path.exists(cp):
-                    os.remove(cp)
-
-            batch_paths.append(batch_out)
-            temp_files.append(batch_out)
-
-        with open(concat_file, "w", encoding="utf-8") as f:
-            for bp in batch_paths:
-                f.write(f"file '{bp}'\n")
-        temp_files.append(concat_file)
-        temp_files.append(stitched_no_sub)
-
-        subprocess.run([
-            "ffmpeg", "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", concat_file,
-            "-i", audio_path,
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-threads", "1",
-            "-shortest",
-            "-movflags", "+faststart",
-            stitched_no_sub,
-        ], check=True)
-
-        # Burn styled Hinglish captions into the Reel video (safe fallback if libass/fonts missing)
-        if ass_path and os.path.exists(ass_path):
-            escaped_ass = ass_path.replace("\\", "/").replace(":", "\\:")
-            try:
-                subprocess.run([
-                    "ffmpeg", "-y",
-                    "-i", stitched_no_sub,
-                    "-vf", f"ass={escaped_ass}",
-                    "-c:v", "libx264",
-                    "-preset", "ultrafast",
-                    "-crf", "22",
-                    "-c:a", "copy",
-                    "-threads", "1",
-                    "-movflags", "+faststart",
-                    output_mp4,
-                ], check=True)
-            except Exception:
-                shutil.copyfile(stitched_no_sub, output_mp4)
-        else:
-            shutil.copyfile(stitched_no_sub, output_mp4)
-    finally:
-        for tf in temp_files:
-            if os.path.exists(tf):
-                os.remove(tf)
-
-
-def process_job(
-    job_id: str,
-    book_path: str,
-    book_name: str,
-    bgm_path: str,
-    target_lang: str,
-    voice: str,
-    mode: str,
-    bgm_db: int,
-    preview: bool,
-    output_format: str = "audio",
-    visual_style: str = "2D Indian Cartoon",
-    reel_tone: str = "comedy",
-    enable_sfx: bool = True,
-    burn_subtitles: bool = True,
-):
-    try:
-        tone_key = reel_tone.lower().strip()
-        if tone_key not in TONE_PRESETS:
-            tone_key = "solo"
-        preset = TONE_PRESETS[tone_key]
-        use_sfx = enable_sfx and preset.get("default_sfx_allowed", True)
-
-        JOBS[job_id]["status"] = "extracting"
-        raw_text, already_in_target = extract_text(book_path, book_name, target_lang)
-        chunks = chunk_text(raw_text)
-        if preview:
-            chunks = chunks[:3]
-
-        JOBS[job_id]["total"] = len(chunks)
-        JOBS[job_id]["status"] = "processing"
-        headers = {
-            "Authorization": f"Bearer {BODHAN_API_KEY}",
-            "Content-Type": "application/json",
-        }
-        translate_headers = {
-            "Authorization": f"Bearer {BODHAN_TRANSLATE_KEY or BODHAN_API_KEY}",
-            "Content-Type": "application/json",
-        }
-
-        intro_ms = 800 if tone_key in ("comedy", "sales") else 2000
-        outro_ms = 1500 if tone_key in ("comedy", "sales") else 3000
-
-        full_narration = AudioSegment.empty()
-        base_pause_ms = preset["pause_ms"]
-        image_paths = []
-        scene_durations = []
-        chunk_timings = []
-        sfx_events = []  # list of (position_ms, cue_name)
-
-        with httpx.Client(timeout=60.0) as client:
-            for idx, chunk in enumerate(chunks):
-                JOBS[job_id]["current"] = idx + 1
-                text_to_speak = chunk
-
-                if mode == "translate" and not already_in_target:
-                    text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers, tone_key)
-
-                # Narration via Bodhan Indic-Speak (clean lang-only instructions + retry)
-                wav_bytes = synthesize_bodhan_tts(client, text_to_speak, voice, target_lang, headers)
-
-                wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_{idx}.wav")
-                with open(wav_path, "wb") as f:
-                    f.write(wav_bytes)
-
-                seg = AudioSegment.from_wav(wav_path)
-                os.remove(wav_path)
-
-                seg_ms = len(seg)
-                num_scenes = 0
-                if output_format == "video":
-                    approx_sec = (seg_ms + base_pause_ms) / 1000.0
-                    num_scenes = max(1, min(3, int(round(approx_sec / preset["scene_cut_sec"]))))
-                    if approx_sec >= 4.0 and num_scenes < 2:
-                        num_scenes = 2
-
-                # Single Gemini call: Hinglish/Romanized SRT + script-aware SFX cue + 2D cartoon scene prompts
-                analysis = analyze_chunk_for_reel(
-                    client=client,
-                    text_chunk=text_to_speak,
-                    target_lang=target_lang,
-                    visual_style=visual_style,
-                    tone_key=tone_key,
-                    num_scenes=num_scenes,
-                    want_video=(output_format == "video"),
-                    enable_sfx=use_sfx,
-                )
-
-                # Record exact spoken start/end timestamps (offset by intro_ms for final audio)
-                chunk_start_ms = intro_ms + len(full_narration)
-                chunk_end_ms = chunk_start_ms + seg_ms
-                chunk_timings.append({
-                    "start_ms": chunk_start_ms,
-                    "end_ms": chunk_end_ms,
-                    "text": analysis["romanized_text"],
-                })
-
-                # If an SFX cue triggers on this punchline, give it breathing room right after speech
-                cue = analysis["sfx_cue"]
-                effective_pause_ms = base_pause_ms
-                if use_sfx and cue != "none":
-                    sfx_events.append((chunk_end_ms + 80, cue))
-                    effective_pause_ms = max(base_pause_ms, 850)
-
-                full_narration += seg + AudioSegment.silent(duration=effective_pause_ms)
-                chunk_sec = (seg_ms + effective_pause_ms) / 1000.0
-
-                # Auto-generate multiple synced 2D cartoon frames per chunk
-                if output_format == "video" and analysis["scene_prompts"]:
-                    per_scene_sec = chunk_sec / len(analysis["scene_prompts"])
-                    for s_idx, prompt in enumerate(analysis["scene_prompts"]):
-                        img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}_{s_idx}.jpg")
-                        generate_pollinations_image(client, prompt, img_path)
-                        image_paths.append(img_path)
-                        scene_durations.append(per_scene_sec)
-
-        # Build synced Hinglish SRT + ASS captions
-        srt_entries = build_subtitle_entries(chunk_timings)
-        out_srt = os.path.join(OUTPUT_DIR, f"{job_id}.srt")
-        out_ass = os.path.join(OUTPUT_DIR, f"{job_id}.ass")
-        write_srt_and_ass(srt_entries, out_srt, out_ass)
-        JOBS[job_id]["srt_file"] = out_srt
-        JOBS[job_id]["has_srt"] = True
-        JOBS[job_id]["sfx_used"] = [cue for _, cue in sfx_events]
-
-        JOBS[job_id]["status"] = "mixing"
-
-        # Load signature outro laugh for every video reel and ensure outro_ms fits it cleanly
-        outro_laugh = get_outro_laugh_sfx() if output_format == "video" else None
-        if outro_laugh is not None:
-            outro_ms = max(outro_ms, len(outro_laugh) + 400)
-
-        bgm = AudioSegment.from_file(bgm_path) + bgm_db
-        total_ms = len(full_narration) + intro_ms + outro_ms
-        bgm_looped = (
-            (bgm * ((total_ms // len(bgm)) + 1))[:total_ms]
-            .fade_in(min(intro_ms, 1500))
-            .fade_out(min(outro_ms, 2500))
-        )
-        final_audio = bgm_looped.overlay(full_narration, position=intro_ms)
-
-        # Overlay script-aware laugh & meme sound effects at exact punchline timestamps
-        for pos_ms, cue in sfx_events:
-            sfx_seg = get_or_generate_sfx(cue)
-            if sfx_seg is not None:
-                sfx_seg = sfx_seg - 4  # Keep punchy without overpowering narration
-                final_audio = final_audio.overlay(sfx_seg, position=min(pos_ms, max(0, len(final_audio) - 200)))
-
-        # Always overlay the signature laugh sound at the end of every video reel
-        if outro_laugh is not None:
-            outro_pos = intro_ms + len(full_narration)
-            final_audio = final_audio.overlay(outro_laugh - 2, position=outro_pos)
-
-        out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
-        final_audio.export(out_mp3, format="mp3", bitrate="192k")
-
-        # Free pydub RAM before FFmpeg starts (critical on Render 512 MB free tier)
-        del full_narration, bgm, bgm_looped, final_audio, outro_laugh
-        gc.collect()
-
-        if output_format == "video" and image_paths:
-            JOBS[job_id]["status"] = "rendering_video"
-            scene_durations[0] += intro_ms / 1000.0
-            scene_durations[-1] += outro_ms / 1000.0
-            out_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}.mp4")
-            build_reel_video(
-                image_paths=image_paths,
-                durations=scene_durations,
-                audio_path=out_mp3,
-                output_mp4=out_mp4,
-                job_id=job_id,
-                transitions=preset["transitions"],
-                ass_path=out_ass if burn_subtitles else None,
-            )
-            for p in image_paths:
-                if os.path.exists(p):
-                    os.remove(p)
-            if os.path.exists(out_ass):
-                os.remove(out_ass)
-            JOBS[job_id]["file"] = out_mp4
-        else:
-            JOBS[job_id]["file"] = out_mp3
-
-        JOBS[job_id]["status"] = "completed"
-    except Exception as e:
-        JOBS[job_id]["status"] = "failed"
-        JOBS[job_id]["error"] = str(e)
 
 
 @app.post("/api/create-job")
 async def create_job(
+    request: Request,
     background_tasks: BackgroundTasks,
     book: UploadFile = File(...),
-    bgm: UploadFile = File(...),
+    bgm: Optional[UploadFile] = File(None),
+    source_lang: str = Form(""),  # accepted for compatibility; the script language is auto-handled
     target_lang: str = Form("hi"),
     voice: str = Form("Amit"),
     mode: str = Form("already_translated"),
@@ -1111,52 +175,87 @@ async def create_job(
     reel_tone: str = Form("comedy"),
     enable_sfx: bool = Form(True),
     burn_subtitles: bool = Form(True),
+    bgm_preset: str = Form("auto"),
+    enable_whoosh: bool = Form(True),
+    duck_bgm: bool = Form(True),
+    emotion_mode: bool = Form(True),
     x_passcode: str = Header(default=""),
 ):
-    if x_passcode != TEAM_PASSCODE:
-        raise HTTPException(status_code=401, detail="Invalid team passcode")
+    _require_passcode(x_passcode)
+    _check_rate_limit(_client_ip(request))
 
-    job_id = str(uuid.uuid4())[:8]
-    book_path = os.path.join(OUTPUT_DIR, f"{job_id}_{book.filename}")
-    bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
+    if output_format not in ("audio", "video"):
+        raise HTTPException(status_code=400, detail="output_format must be 'audio' or 'video'.")
+    if mode not in ("already_translated", "translate"):
+        raise HTTPException(status_code=400, detail="mode must be 'already_translated' or 'translate'.")
+    bgm_db = max(-60, min(0, bgm_db))
 
-    with open(book_path, "wb") as f:
-        shutil.copyfileobj(book.file, f)
-    with open(bgm_path, "wb") as f:
-        shutil.copyfileobj(bgm.file, f)
+    job_id = uuid.uuid4().hex[:12]
+    base = os.path.join(OUTPUT_DIR, job_id)
+    book_path = _save_upload(book, f"{base}_book", BOOK_EXTENSIONS, "script")
+    bgm_path = None
+    if bgm is not None and bgm.filename:
+        try:
+            bgm_path = _save_upload(bgm, f"{base}_bgm", BGM_EXTENSIONS, "music")
+        except Exception:
+            if os.path.exists(book_path):
+                os.remove(book_path)
+            raise
 
-    JOBS[job_id] = {"status": "queued", "current": 0, "total": 0, "has_srt": False}
-    background_tasks.add_task(
-        process_job,
-        job_id,
-        book_path,
-        book.filename,
-        bgm_path,
-        target_lang,
-        voice,
-        mode,
-        bgm_db,
-        preview,
-        output_format,
-        visual_style,
-        reel_tone,
-        enable_sfx,
-        burn_subtitles,
-    )
+    store.create(job_id, input_paths=[p for p in (book_path, bgm_path) if p], output_format=output_format)
+
+    opts = {
+        "book_name": os.path.basename(book_path),  # server-chosen name; only the extension matters
+        "target_lang": target_lang,
+        "voice": voice,
+        "mode": mode,
+        "bgm_db": bgm_db,
+        "preview": preview,
+        "output_format": output_format,
+        "visual_style": visual_style,
+        "reel_tone": reel_tone,
+        "enable_sfx": enable_sfx,
+        "burn_subtitles": burn_subtitles,
+        "bgm_preset": bgm_preset,
+        "enable_whoosh": enable_whoosh,
+        "duck_bgm": duck_bgm,
+        "emotion_mode": emotion_mode,
+    }
+    background_tasks.add_task(process_job, store, job_id, book_path, bgm_path, opts)
     return {"job_id": job_id}
 
 
 @app.get("/api/status/{job_id}")
 def get_status(job_id: str):
-    if job_id not in JOBS:
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found. It may have expired or the server restarted.")
+    return public_view(job_id, job)
+
+
+@app.get("/api/jobs")
+def list_jobs(x_passcode: str = Header(default="")):
+    _require_passcode(x_passcode)
+    return {"jobs": store.list_recent(30)}
+
+
+@app.delete("/api/jobs/{job_id}")
+def cancel_or_delete(job_id: str, x_passcode: str = Header(default="")):
+    _require_passcode(x_passcode)
+    job = store.get(job_id)
+    if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    return JOBS[job_id]
+    if job["status"] in ("completed", "failed"):
+        remove_job_files(store.delete(job_id))
+        return {"deleted": True}
+    store.request_cancel(job_id)
+    return {"cancelling": True}
 
 
 @app.get("/api/download/{job_id}")
 def download_audio(job_id: str):
-    job = JOBS.get(job_id)
-    if not job or job.get("status") != "completed":
+    job = store.get(job_id)
+    if not job or job.get("status") != "completed" or not job.get("file") or not os.path.exists(job["file"]):
         raise HTTPException(status_code=404, detail="File not ready")
     file_path = job["file"]
     is_video = file_path.endswith(".mp4")
@@ -1169,7 +268,7 @@ def download_audio(job_id: str):
 
 @app.get("/api/download-srt/{job_id}")
 def download_srt(job_id: str):
-    job = JOBS.get(job_id)
+    job = store.get(job_id)
     if not job or not job.get("srt_file") or not os.path.exists(job["srt_file"]):
         raise HTTPException(status_code=404, detail="SRT file not ready")
     return FileResponse(
