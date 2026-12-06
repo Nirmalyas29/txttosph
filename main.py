@@ -1,5 +1,6 @@
 import os
 import re
+import base64
 import hmac
 import gc
 import json
@@ -37,6 +38,8 @@ BODHAN_TRANSLATE_KEY = os.getenv("BODHAN_TRANSLATE_KEY", "")
 TEAM_PASSCODE = os.getenv("TEAM_PASSCODE", "myteam123")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID") or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+CF_API_TOKEN = os.getenv("CF_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN", "")
 
 
 
@@ -1149,34 +1152,87 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             )
 
 
-def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
-    """Generates a crisp 2D cartoon frame via Pollinations.ai matching the chosen aspect ratio."""
+def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Generates a 2D cartoon frame via Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)."""
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+        return False
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    full_prompt = f"{prompt}, {ar['prompt']}"
-    encoded = urllib.parse.quote(full_prompt)
+    clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:1800]
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    headers = {
+        "Authorization": f"Bearer {CF_API_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {"prompt": clean_prompt, "steps": 4}
+    last_err = None
+    for attempt in range(2):
+        try:
+            res = client.post(url, headers=headers, json=payload, timeout=90.0)
+            if res.status_code == 429 and attempt == 0:
+                time.sleep(3.0)
+                continue
+            res.raise_for_status()
+            data = res.json()
+            b64_img = (data.get("result") or {}).get("image")
+            if b64_img:
+                img_bytes = base64.b64decode(b64_img)
+                if len(img_bytes) > 2000:
+                    with open(output_path, "wb") as f:
+                        f.write(img_bytes)
+                    return True
+            last_err = RuntimeError(f"Cloudflare returned no image: {str(data.get('errors', ''))[:160]}")
+        except Exception as e:
+            last_err = e
+            continue
+    if last_err:
+        raise last_err
+    return False
+
+
+def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
+    """Generates a crisp 2D cartoon frame via Cloudflare Workers AI (primary) with Pollinations.ai fallback."""
+    cf_err = None
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        try:
+            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
+                return
+        except Exception as e:
+            cf_err = e
+
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:450]
+    encoded = urllib.parse.quote(clean_prompt, safe="")
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
 
     last_err = None
-    for attempt in range(2):
+    # Try flux first, then fallback to default/zimage if flux is busy or rate-limited
+    for model_param in ("model=flux&", "model=zimage&", ""):
         seed = random.randint(1000, 999999)
         url = (
             f"https://gen.pollinations.ai/image/{encoded}"
-            f"?model=flux&width={ar['w']}&height={ar['h']}&nologo=true&enhance=true&seed={seed}"
+            f"?{model_param}width={ar['w']}&height={ar['h']}&nologo=true&seed={seed}"
         )
         try:
-            res = client.get(url, headers=headers, timeout=90.0)
+            res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
+            if res.status_code == 429:
+                time.sleep(4.0)
+                res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
             res.raise_for_status()
-            if len(res.content) > 2000:
+            ctype = (res.headers.get("content-type") or "").lower()
+            if len(res.content) > 2000 and ("image" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P")):
                 with open(output_path, "wb") as f:
                     f.write(res.content)
                 return
+            last_err = RuntimeError(f"Non-image response ({ctype}, {len(res.content)} bytes)")
         except Exception as e:
             last_err = e
             continue
 
+    if cf_err and last_err:
+        raise RuntimeError(f"Cloudflare failed ({cf_err}); Pollinations fallback failed ({last_err})")
     if last_err:
         raise last_err
-    raise RuntimeError("Pollinations returned an empty image")
+    raise RuntimeError("Image generation returned an empty image")
 
 
 # Camera moves per tone: energetic for comedy/sales, slow and gentle for devotional.
@@ -2036,8 +2092,9 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
                 try:
                     generate_pollinations_image(client, prompt, img_path, req.aspect_ratio)
                     image_ok = os.path.exists(img_path)
-                except Exception:
+                except Exception as img_err:
                     image_ok = False
+                    JOBS[job_id]["image_error"] = str(img_err)[:200]
 
                 quoted_src = extract_quoted_dialogues(spoken_text)
                 quoted_rom = extract_quoted_dialogues(analysis["romanized_text"])
@@ -2766,8 +2823,9 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 try:
                     generate_pollinations_image(client, vprompt, img_path, req.aspect_ratio)
                     image_ok = os.path.exists(img_path)
-                except Exception:
+                except Exception as img_err:
                     image_ok = False
+                    JOBS[job_id]["image_error"] = str(img_err)[:200]
 
                 char_name = str(item.get("character", "")).strip() or f"Char_{idx + 1}"
                 char_key = (sc_voice, char_name.lower())
