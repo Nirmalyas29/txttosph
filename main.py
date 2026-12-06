@@ -512,18 +512,22 @@ def generate_script(req: ScriptGenerateRequest, x_passcode: str = Header(default
     lang_name = LANG_NAMES.get(req.target_lang, req.target_lang)
     tone_key = req.reel_tone.lower().strip()
     preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
-    dur = max(15, min(90, int(req.duration_sec)))
+    dur = max(15, min(600, int(req.duration_sec)))
     target_words = max(35, int(dur * 2.2))
 
     prompt = (
-        f"Write a punchy, ready-to-narrate {dur}-second microdrama / Reel script (~{target_words} words) "
-        f"in natural spoken {lang_name} ({lang_name} script) with a {preset['voice_tone']}.\n"
-        f"Topic / Idea: {idea}\n"
-        f"Rules:\n"
-        f"- Write 4 to 6 short scenes, one scene per line.\n"
-        f"- Wrap every spoken character dialogue in double quotes \"...\" so subtitles capture only the spoken dialogues.\n"
-        f"- Start with an immediate hook in the first line.\n"
-        f"- Output ONLY the script lines in {lang_name} script. No markdown, no numbering, no English explanations."
+        f"You are a professional {lang_name} screenwriter and microdrama director.\n"
+        f"Follow the user's instructions below STRICTLY and literally.\n\n"
+        f"USER INSTRUCTIONS / BRIEF:\n{idea}\n\n"
+        f"DEFAULTS (use ONLY if the user's instructions do not specify otherwise):\n"
+        f"- Target length: ~{dur} seconds (~{target_words} words), 4 to 6 scenes.\n"
+        f"- Tone: {preset['voice_tone']}.\n\n"
+        f"CRITICAL RULES:\n"
+        f"1. NEVER write a joke, roast, or meta-commentary about the user's instructions. Execute the actual story/script they asked for.\n"
+        f"2. If the user's instructions specify a genre (e.g. suspense, thriller, drama), number of scenes, parts, or pacing, OBEY the user's instructions over the defaults above.\n"
+        f"3. Write the script in natural spoken {lang_name} ({lang_name} script), one scene per line.\n"
+        f"4. Put brief visual/action cues in [square brackets] and wrap EVERY spoken dialogue in double quotes \"...\" so the subtitle generator captures only the spoken dialogues.\n"
+        f"5. Output ONLY the script lines. No intro, no outro, no markdown fences, no commentary."
     )
 
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
@@ -1365,12 +1369,8 @@ def process_job(
 
                 seg = AudioSegment.from_wav(wav_path)
                 os.remove(wav_path)
-                sc_emo = str(sc.get("emotion") or "").strip().lower()
-                sc_int = int(sc.get("intensity") or 2)
-                sc_pitch = float(sc.get("pitch_st") or 0.0)
-                if not sc_emo:
-                    sc_emo, sc_int = heuristic_emotion(spoken_clean)
-                seg = level_voice(apply_prosody(seg, sc_emo, sc_int, extra_pitch_st=sc_pitch))
+                sc_emo, sc_int = heuristic_emotion(spoken_clean)
+                seg = level_voice(apply_prosody(seg, sc_emo, sc_int))
 
                 seg_ms = len(seg)
                 num_scenes = 0
