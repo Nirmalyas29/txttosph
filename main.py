@@ -737,8 +737,28 @@ def translate_chunk(client: httpx.Client, chunk: str, target_lang: str, translat
     return translated or chunk
 
 
+_BODHAN_LAST_CALL = 0.0
+_BODHAN_MIN_INTERVAL = 2.0  # polite pacing to avoid bursting Bodhan RPM limits
+TTS_CACHE_DIR = os.path.join(OUTPUT_DIR, "tts_cache")
+os.makedirs(TTS_CACHE_DIR, exist_ok=True)
+
+
 def synthesize_bodhan_tts(client: httpx.Client, text_to_speak: str, voice: str, target_lang: str, headers: dict) -> bytes:
-    """Calls Bodhan Indic-Speak with clean {"lang": target_lang} instructions and automatic retry."""
+    """
+    Calls Bodhan Indic-Speak with:
+    - Disk cache (avoids re-calling Bodhan for identical lines on re-renders)
+    - Polite pacing between requests
+    - Smart HTTP 429 rate-limit backoff (respects Retry-After header, waits up to 60s)
+    """
+    import hashlib
+    global _BODHAN_LAST_CALL
+
+    cache_key = hashlib.sha256(f"{target_lang}|{voice}|{text_to_speak}".encode("utf-8")).hexdigest()[:24]
+    cache_path = os.path.join(TTS_CACHE_DIR, f"{cache_key}.wav")
+    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 1000:
+        with open(cache_path, "rb") as f:
+            return f.read()
+
     last_err = None
     payload = {
         "model": "indic-speak",
@@ -746,19 +766,43 @@ def synthesize_bodhan_tts(client: httpx.Client, text_to_speak: str, voice: str, 
         "voice": voice,
         "instructions": json.dumps({"lang": target_lang}),
     }
-    for attempt in range(3):
+    backoff_429 = [12.0, 25.0, 45.0, 62.0]
+
+    for attempt in range(5):
+        # Pace consecutive calls so we don't burst past Bodhan's per-minute limit
+        elapsed = time.time() - _BODHAN_LAST_CALL
+        if elapsed < _BODHAN_MIN_INTERVAL:
+            time.sleep(_BODHAN_MIN_INTERVAL - elapsed)
+
         try:
+            _BODHAN_LAST_CALL = time.time()
             tts_res = client.post(
                 "https://api.bodhan.ai/v1/audio/speech",
                 headers=headers,
                 json=payload,
             )
+            if tts_res.status_code == 429:
+                retry_after = tts_res.headers.get("retry-after") or tts_res.headers.get("Retry-After")
+                try:
+                    wait_s = float(retry_after) if retry_after else backoff_429[min(attempt, len(backoff_429) - 1)]
+                except Exception:
+                    wait_s = backoff_429[min(attempt, len(backoff_429) - 1)]
+                wait_s = max(5.0, min(65.0, wait_s + 1.0))
+                if attempt < 4:
+                    time.sleep(wait_s)
+                    continue
             tts_res.raise_for_status()
-            return tts_res.content
+            wav_bytes = tts_res.content
+            try:
+                with open(cache_path, "wb") as f:
+                    f.write(wav_bytes)
+            except OSError:
+                pass
+            return wav_bytes
         except Exception as e:
             last_err = e
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
+            if attempt < 4:
+                time.sleep(3.0 * (attempt + 1))
     raise last_err
 
 
