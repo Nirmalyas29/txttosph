@@ -1,5 +1,6 @@
 import os
 import re
+import hmac
 import gc
 import json
 import uuid
@@ -20,9 +21,13 @@ from pydub import AudioSegment
 
 app = FastAPI(title="Indic Book-to-AudioStory & Animated Reel Backend")
 
+ALLOWED_ORIGINS = [
+    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
+] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -32,6 +37,10 @@ BODHAN_TRANSLATE_KEY = os.getenv("BODHAN_TRANSLATE_KEY", "")
 TEAM_PASSCODE = os.getenv("TEAM_PASSCODE", "myteam123")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
+
+
+def _authorized(x_passcode: str) -> bool:
+    return hmac.compare_digest(x_passcode or "", TEAM_PASSCODE)
 
 JOBS = {}  # In-memory job tracker (swap with Upstash Redis when scaling)
 MAX_RETAINED_JOBS = 10
@@ -48,7 +57,7 @@ def _prune_old_jobs():
         job = JOBS.pop(oldest, None)
         if not job:
             continue
-        for key in ("file", "srt_file"):
+        for key in ("file", "srt_file", "audio_file", "voice_file"):
             p = job.get(key)
             if p and os.path.exists(p):
                 try:
@@ -75,7 +84,197 @@ LANG_NAMES = {
     "ur": "Urdu",
     "en": "English",
     "sa": "Sanskrit",
+    "brx": "Bodo",
+    "doi": "Dogri",
+    "ks": "Kashmiri",
+    "kok": "Konkani",
+    "mai": "Maithili",
+    "mni": "Manipuri",
+    "ne": "Nepali",
+    "sat": "Santali",
+    "sd": "Sindhi",
 }
+
+GEMINI_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+)
+
+
+def extract_quoted_dialogues(text: str) -> str:
+    """Extracts ONLY spoken dialogue enclosed in double quotes ("..." or “...”)."""
+    if not text:
+        return ""
+    matches = re.findall(r'["“]([^"”]+)["”]', text)
+    cleaned = [re.sub(r"\s+", " ", m).strip() for m in matches if m.strip()]
+    return " ".join(cleaned)
+
+
+def clean_for_tts(text: str) -> str:
+    """Strips stage directions in [brackets] and quote characters so TTS speaks naturally."""
+    if not text:
+        return ""
+    # Remove [stage directions]
+    t = re.sub(r"\[[^\]]*\]", " ", text)
+    # Remove quote symbols so TTS doesn't pause awkwardly or pronounce them
+    t = t.replace('"', "").replace("“", "").replace("”", "")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def parse_timestamp_ms(ts) -> int:
+    """Parses 'MM:SS', 'HH:MM:SS', 'SS.s', or numeric seconds into milliseconds."""
+    if ts is None or ts == "":
+        return 0
+    if isinstance(ts, (int, float)):
+        return max(0, int(round(float(ts) * 1000)))
+    s = str(ts).strip()
+    if not s:
+        return 0
+    try:
+        if ":" in s:
+            parts = [float(p) for p in s.split(":")]
+            if len(parts) == 2:
+                return max(0, int(round((parts[0] * 60 + parts[1]) * 1000)))
+            if len(parts) == 3:
+                return max(0, int(round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000)))
+        return max(0, int(round(float(s) * 1000)))
+    except Exception:
+        return 0
+
+# ============================================================================
+# EMOTION PROSODY, VOICE LEVELING & AUTOMATIC MULTI-SPEAKER DETECTION (from v3)
+# ============================================================================
+
+EMOTIONS = [
+    "neutral", "happy", "excited", "angry", "sad", "surprised",
+    "sarcastic", "scared", "whisper", "laughing", "confused", "proud",
+]
+
+EMOTION_PROSODY = {
+    "neutral":   {"speed": 1.00, "pitch":  0.0, "gain":  0.0, "pause": 1.0},
+    "happy":     {"speed": 1.06, "pitch":  1.0, "gain":  1.0, "pause": 0.9},
+    "excited":   {"speed": 1.13, "pitch":  1.6, "gain":  2.5, "pause": 0.7},
+    "angry":     {"speed": 1.08, "pitch": -0.6, "gain":  3.5, "pause": 0.8},
+    "sad":       {"speed": 0.88, "pitch": -1.8, "gain": -3.0, "pause": 1.5},
+    "surprised": {"speed": 1.05, "pitch":  2.6, "gain":  1.5, "pause": 1.1},
+    "sarcastic": {"speed": 0.93, "pitch": -0.8, "gain":  0.0, "pause": 1.3},
+    "scared":    {"speed": 1.12, "pitch":  1.6, "gain": -1.0, "pause": 0.8},
+    "whisper":   {"speed": 0.94, "pitch":  0.0, "gain": -8.0, "pause": 1.2},
+    "laughing":  {"speed": 1.06, "pitch":  1.2, "gain":  1.0, "pause": 0.9},
+    "confused":  {"speed": 0.94, "pitch":  1.0, "gain": -1.0, "pause": 1.2},
+    "proud":     {"speed": 0.97, "pitch": -0.4, "gain":  1.5, "pause": 1.1},
+}
+
+SPEAKER_B_PITCH_ST = 3.0
+DIALOGUE_BASE_PAUSE_MS = 450
+DIALOGUE_PREVIEW_LINES = 6
+
+LANG_VOICES = {
+    "hi": ["Amit", "Kavya", "Suhani"], "sa": ["Aryaman", "Bharati"], "bn": ["Sourav", "Ishita"],
+    "as": ["Ankur", "Prastuti"], "brx": ["Sansuma", "Gwrbw"], "doi": ["Sham", "Preeti"],
+    "gu": ["Parth", "Dhara"], "kn": ["Adarsh", "Deepika"], "ks": ["Ishfaq", "Zoon"],
+    "kok": ["Sandeep", "Anjali"], "mai": ["Madhukar", "Vaidehi"], "ml": ["Kiran", "Lakshmi"],
+    "mni": ["Chaoba", "Thoibi"], "mr": ["Chinmay", "Anagha"], "ne": ["Sagar", "Srijana"],
+    "or": ["Akash", "Itishree"], "pa": ["Manpreet", "Kaur"], "sat": ["Sibu", "Phulmani"],
+    "sd": ["Rano", "Moomal"], "ta": ["Arun", "Anitha"], "te": ["Vamsi", "Sravani"],
+    "ur": ["Zaid", "Saba"], "en": ["Amit", "Kavya"],
+}
+
+_LABEL_RE = re.compile(
+    r"^\s*[\(\[]?([^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24}(?:\s[^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24})?)[\)\]]?\s*[:\uff1a]\s+(?=\S)"
+)
+
+
+def detect_speaker_labels(lines: list):
+    """Returns (stripped_lines, speakers) when the script is written as 'Name: line'."""
+    labels = []
+    for ln in lines:
+        m = _LABEL_RE.match(ln)
+        labels.append(m.group(1).strip().lower() if m else None)
+    found = [l for l in labels if l]
+    if len(found) * 2 < len(lines) or len(set(found)) < 2:
+        return lines, None
+    order = {}
+    stripped, speakers, last = [], [], "A"
+    for ln, lab in zip(lines, labels):
+        if lab:
+            if lab not in order:
+                order[lab] = "AB"[len(order) % 2]
+            last = order[lab]
+            ln = _LABEL_RE.sub("", ln, count=1)
+        stripped.append(ln)
+        speakers.append(last)
+    return stripped, speakers
+
+
+def heuristic_emotion(text: str):
+    """Cheap fallback emotion detector from punctuation."""
+    t = text.strip()
+    if "?!" in t or "!?" in t:
+        return "surprised", 2
+    if t.endswith("!") or "!" in t:
+        return "excited", 2
+    if "?" in t:
+        return "confused", 1
+    if t.endswith("...") or t.endswith("\u2026"):
+        return "sad", 1
+    return "neutral", 2
+
+
+def pick_second_voice(target_lang: str, first_voice: str, requested: str = "") -> str:
+    if requested.strip():
+        return requested.strip()
+    for v in LANG_VOICES.get(target_lang, []):
+        if v != first_voice:
+            return v
+    return first_voice
+
+
+def apply_prosody(seg: AudioSegment, emotion: str, intensity: int = 2, extra_pitch_st: float = 0.0) -> AudioSegment:
+    """Shapes one spoken line (speed / pitch / loudness) to its emotion via FFmpeg."""
+    prof = EMOTION_PROSODY.get(emotion, EMOTION_PROSODY["neutral"])
+    k = {1: 0.6, 2: 1.0, 3: 1.4}.get(intensity, 1.0)
+    speed = max(0.8, min(1.25, 1.0 + (prof["speed"] - 1.0) * k))
+    st = max(-4.0, min(4.0, prof["pitch"] * k + extra_pitch_st))
+    gain = prof["gain"] * k
+    if abs(speed - 1.0) < 0.01 and abs(st) < 0.05:
+        return seg.apply_gain(gain) if gain else seg
+    in_path = os.path.join(OUTPUT_DIR, f"pros_{uuid.uuid4().hex[:8]}_in.wav")
+    out_path = os.path.join(OUTPUT_DIR, f"pros_{uuid.uuid4().hex[:8]}_out.wav")
+    try:
+        sr = seg.frame_rate
+        pitch_ratio = 2 ** (st / 12.0)
+        tempo = max(0.5, min(2.0, speed / pitch_ratio))
+        seg.export(in_path, format="wav")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", in_path, "-af",
+                f"asetrate={int(sr * pitch_ratio)},aresample={sr},atempo={tempo:.4f}",
+                "-ar", str(sr), "-ac", "1", out_path,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+        )
+        shaped = AudioSegment.from_wav(out_path)
+        return shaped.apply_gain(gain) if gain else shaped
+    except Exception:
+        return seg.apply_gain(gain) if gain else seg
+    finally:
+        for pth in (in_path, out_path):
+            if os.path.exists(pth):
+                try:
+                    os.remove(pth)
+                except OSError:
+                    pass
+
+
+def level_voice(seg: AudioSegment, target_dbfs: float = -20.0) -> AudioSegment:
+    """Brings every spoken line to a similar loudness so two different voices sit evenly."""
+    if seg.dBFS == float("-inf"):
+        return seg
+    gain = max(-12.0, min(12.0, target_dbfs - seg.dBFS))
+    return seg.apply_gain(gain)
+
 
 LANG_JSON_KEYS = {
     "hi": ["hindi", "hi"],
@@ -302,10 +501,10 @@ class ScriptGenerateRequest(BaseModel):
 
 @app.post("/api/generate-script")
 def generate_script(req: ScriptGenerateRequest, x_passcode: str = Header(default="")):
-    if x_passcode != TEAM_PASSCODE:
+    if not _authorized(x_passcode):
         raise HTTPException(status_code=401, detail="Invalid team passcode")
     if not GEMINI_API_KEY:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured on the server")
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured on the Render server")
     idea = req.idea.strip()
     if not idea:
         raise HTTPException(status_code=400, detail="Please enter an idea or topic first")
@@ -317,32 +516,41 @@ def generate_script(req: ScriptGenerateRequest, x_passcode: str = Header(default
     target_words = max(35, int(dur * 2.2))
 
     prompt = (
-        f"Write a punchy, ready-to-narrate {dur}-second social media Reel script (~{target_words} words) "
+        f"Write a punchy, ready-to-narrate {dur}-second microdrama / Reel script (~{target_words} words) "
         f"in natural spoken {lang_name} ({lang_name} script) with a {preset['voice_tone']}.\n"
         f"Topic / Idea: {idea}\n"
         f"Rules:\n"
-        f"- Start with an immediate hook in the first sentence.\n"
-        f"- Write short, crisp spoken sentences separated by newlines.\n"
-        f"- Output ONLY the spoken {lang_name} narration text. No stage directions, no speaker labels, no brackets, no markdown, no English translation."
+        f"- Write 4 to 6 short scenes, one scene per line.\n"
+        f"- Wrap every spoken character dialogue in double quotes \"...\" so subtitles capture only the spoken dialogues.\n"
+        f"- Start with an immediate hook in the first line.\n"
+        f"- Output ONLY the script lines in {lang_name} script. No markdown, no numbering, no English explanations."
     )
 
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
 
-    with httpx.Client(timeout=30.0) as client:
-        for model in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+    last_error = "No Gemini models responded"
+    with httpx.Client(timeout=35.0) as client:
+        for model in GEMINI_MODELS:
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 res = client.post(url, headers=headers, json=payload)
                 if res.status_code == 200:
                     data = res.json()
-                    script = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                    if script:
-                        return {"script": script}
-            except Exception:
+                    candidates = data.get("candidates") or []
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts") or []
+                        text = "".join(str(p.get("text", "")) for p in parts).strip()
+                        if text:
+                            return {"script": text, "model": model}
+                    last_error = f"{model}: empty response"
+                else:
+                    last_error = f"{model}: HTTP {res.status_code} {res.text[:160]}"
+            except Exception as e:
+                last_error = f"{model}: {str(e)[:160]}"
                 continue
 
-    raise HTTPException(status_code=502, detail="Could not generate script right now. Please try again.")
+    raise HTTPException(status_code=502, detail=f"Auto-draft failed ({last_error})")
 
 
 def extract_text(file_path: str, filename: str, target_lang: str = "hi"):
@@ -454,7 +662,7 @@ def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: st
 
     lang_name = LANG_NAMES.get(target_lang, target_lang)
     preset = TONE_PRESETS.get(tone_key, TONE_PRESETS["solo"])
-    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    models = GEMINI_MODELS
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
@@ -587,7 +795,7 @@ def analyze_chunk_for_reel(
     if not GEMINI_API_KEY:
         return result
 
-    models = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    models = GEMINI_MODELS
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
@@ -1084,7 +1292,8 @@ def process_job(
     job_id: str,
     book_path: str,
     book_name: str,
-    bgm_path: str,
+    bgm_path: str | None,
+    bgm_is_temp: bool,
     target_lang: str,
     voice: str,
     mode: str,
@@ -1097,6 +1306,8 @@ def process_job(
     burn_subtitles: bool = True,
     aspect_ratio: str = "9:16",
     caption_style: str = "yellow_pop",
+    soundtrack_cues: list | None = None,
+    quotes_only_srt: bool = True,
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -1145,7 +1356,8 @@ def process_job(
                     text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers, tone_key)
 
                 # Narration via Bodhan Indic-Speak (clean lang-only instructions + retry)
-                wav_bytes = synthesize_bodhan_tts(client, text_to_speak, voice, target_lang, headers)
+                spoken_clean = clean_for_tts(text_to_speak) or text_to_speak
+                wav_bytes = synthesize_bodhan_tts(client, spoken_clean, voice, target_lang, headers)
 
                 wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_{idx}.wav")
                 with open(wav_path, "wb") as f:
@@ -1153,6 +1365,12 @@ def process_job(
 
                 seg = AudioSegment.from_wav(wav_path)
                 os.remove(wav_path)
+                sc_emo = str(sc.get("emotion") or "").strip().lower()
+                sc_int = int(sc.get("intensity") or 2)
+                sc_pitch = float(sc.get("pitch_st") or 0.0)
+                if not sc_emo:
+                    sc_emo, sc_int = heuristic_emotion(spoken_clean)
+                seg = level_voice(apply_prosody(seg, sc_emo, sc_int, extra_pitch_st=sc_pitch))
 
                 seg_ms = len(seg)
                 num_scenes = 0
@@ -1177,11 +1395,20 @@ def process_job(
                 # Record exact spoken start/end timestamps (offset by intro_ms for final audio)
                 chunk_start_ms = intro_ms + len(full_narration)
                 chunk_end_ms = chunk_start_ms + seg_ms
-                chunk_timings.append({
-                    "start_ms": chunk_start_ms,
-                    "end_ms": chunk_end_ms,
-                    "text": analysis["romanized_text"],
-                })
+                caption_for_srt = analysis["romanized_text"]
+                if quotes_only_srt:
+                    quoted_src = extract_quoted_dialogues(text_to_speak)
+                    if quoted_src:
+                        quoted_rom = extract_quoted_dialogues(analysis["romanized_text"])
+                        caption_for_srt = quoted_rom or quoted_src
+                    else:
+                        caption_for_srt = ""
+                if caption_for_srt.strip():
+                    chunk_timings.append({
+                        "start_ms": chunk_start_ms,
+                        "end_ms": chunk_end_ms,
+                        "text": caption_for_srt.strip(),
+                    })
 
                 # If an SFX cue triggers on this punchline, give it breathing room right after speech
                 # Placement rules: skip the hook (first line) and the last line (the outro laugh owns the ending),
@@ -1231,20 +1458,36 @@ def process_job(
         if outro_laugh is not None:
             outro_ms = max(outro_ms, len(outro_laugh) + 400)
 
-        bgm = AudioSegment.from_file(bgm_path) + bgm_db
         total_ms = len(full_narration) + intro_ms + outro_ms
-        bgm_looped = (
-            (bgm * ((total_ms // len(bgm)) + 1))[:total_ms]
-            .fade_in(min(intro_ms, 1500))
-            .fade_out(min(outro_ms, 2500))
+        # Export pure generated voiceover track so it is always available alongside video
+        out_voice_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}_voice.mp3")
+        AudioSegment.silent(duration=intro_ms).append(full_narration, crossfade=0).export(
+            out_voice_mp3, format="mp3", bitrate="160k"
         )
-        final_audio = bgm_looped.overlay(full_narration, position=intro_ms)
+        JOBS[job_id]["voice_file"] = out_voice_mp3
+        JOBS[job_id]["has_voice"] = True
+
+        if bgm_path and os.path.exists(bgm_path):
+            bgm = AudioSegment.from_file(bgm_path) + bgm_db
+            bgm_looped = (
+                (bgm * ((total_ms // len(bgm)) + 1))[:total_ms]
+                .fade_in(min(intro_ms, 1500))
+                .fade_out(min(outro_ms, 2500))
+            )
+            final_audio = bgm_looped.overlay(full_narration, position=intro_ms)
+            del bgm, bgm_looped
+        else:
+            final_audio = AudioSegment.silent(duration=total_ms).overlay(full_narration, position=intro_ms)
+
+        # Apply user-specified timestamped inbuilt soundtracks & SFX
+        if soundtrack_cues:
+            final_audio = apply_timestamped_soundtracks(final_audio, soundtrack_cues, total_ms)
 
         # Overlay script-aware laugh & meme sound effects at exact punchline timestamps
         for pos_ms, cue in sfx_events:
             sfx_seg = get_or_generate_sfx(cue)
             if sfx_seg is not None:
-                sfx_seg = sfx_seg - 2  # levelled already; small trim keeps narration clear
+                sfx_seg = sfx_seg - 2
                 final_audio = final_audio.overlay(sfx_seg, position=min(pos_ms, max(0, len(final_audio) - 200)))
 
         # Always overlay the signature laugh sound at the end of every video reel
@@ -1254,9 +1497,11 @@ def process_job(
 
         out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
         final_audio.export(out_mp3, format="mp3", bitrate="192k")
+        JOBS[job_id]["audio_file"] = out_mp3
+        JOBS[job_id]["has_audio"] = True
 
         # Free pydub RAM before FFmpeg starts (critical on Render 512 MB free tier)
-        del full_narration, bgm, bgm_looped, final_audio, outro_laugh
+        del full_narration, final_audio, outro_laugh
         gc.collect()
 
         if output_format == "video" and image_paths:
@@ -1280,8 +1525,6 @@ def process_job(
                     os.remove(p)
             if os.path.exists(out_ass):
                 os.remove(out_ass)
-            if os.path.exists(out_mp3):
-                os.remove(out_mp3)
             JOBS[job_id]["file"] = out_mp4
         else:
             JOBS[job_id]["file"] = out_mp3
@@ -1291,18 +1534,23 @@ def process_job(
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["error"] = str(e)
     finally:
-        for src_path in (book_path, bgm_path):
-            if src_path and os.path.exists(src_path):
-                try:
-                    os.remove(src_path)
-                except OSError:
-                    pass
+        if book_path and os.path.exists(book_path):
+            try:
+                os.remove(book_path)
+            except OSError:
+                pass
+        if bgm_is_temp and bgm_path and os.path.exists(bgm_path):
+            try:
+                os.remove(bgm_path)
+            except OSError:
+                pass
 
 
 @app.post("/api/create-job")
 async def create_job(
     background_tasks: BackgroundTasks,
-    bgm: UploadFile = File(...),
+    bgm: Optional[UploadFile] = File(default=None),
+    bgm_preset: str = Form("none"),
     book: Optional[UploadFile] = File(default=None),
     script_text: str = Form(""),
     source_lang: str = Form("sa"),
@@ -1318,13 +1566,22 @@ async def create_job(
     burn_subtitles: bool = Form(True),
     aspect_ratio: str = Form("9:16"),
     caption_style: str = Form("yellow_pop"),
+    soundtrack_cues_json: str = Form("[]"),
+    quotes_only_srt: bool = Form(True),
     x_passcode: str = Header(default=""),
 ):
-    if x_passcode != TEAM_PASSCODE:
+    if not _authorized(x_passcode):
         raise HTTPException(status_code=401, detail="Invalid team passcode")
 
     if book is None and not script_text.strip():
         raise HTTPException(status_code=400, detail="Upload a script file or paste script text")
+
+    try:
+        soundtrack_cues = json.loads(soundtrack_cues_json) if soundtrack_cues_json else []
+        if not isinstance(soundtrack_cues, list):
+            soundtrack_cues = []
+    except Exception:
+        soundtrack_cues = []
 
     _prune_old_jobs()
     job_id = str(uuid.uuid4())[:8]
@@ -1339,17 +1596,24 @@ async def create_job(
         with open(book_path, "w", encoding="utf-8") as f:
             f.write(script_text.strip())
 
-    bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
-    with open(bgm_path, "wb") as f:
-        shutil.copyfileobj(bgm.file, f)
+    bgm_path = None
+    bgm_is_temp = False
+    if bgm is not None and bgm.filename:
+        bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
+        with open(bgm_path, "wb") as f:
+            shutil.copyfileobj(bgm.file, f)
+        bgm_is_temp = True
+    elif bgm_preset and bgm_preset != "none":
+        bgm_path = get_or_generate_builtin_bgm(bgm_preset)
 
-    JOBS[job_id] = {"status": "queued", "current": 0, "total": 0, "has_srt": False}
+    JOBS[job_id] = {"status": "queued", "current": 0, "total": 0, "has_srt": False, "has_audio": False, "has_voice": False}
     background_tasks.add_task(
         process_job,
         job_id,
         book_path,
         book_name,
         bgm_path,
+        bgm_is_temp,
         target_lang,
         voice,
         mode,
@@ -1362,6 +1626,8 @@ async def create_job(
         burn_subtitles,
         aspect_ratio,
         caption_style,
+        soundtrack_cues,
+        quotes_only_srt,
     )
     return {"job_id": job_id}
 
@@ -1400,7 +1666,7 @@ def download_srt(job_id: str):
 
 
 # ============================================================================
-# FLIKI-STYLE STUDIO EXTENSIONS: Built-in BGM, Voice Previews & Storyboard API
+# MICRODRAMA STUDIO & TIMESTAMPED SOUNDTRACK EXTENSIONS
 # ============================================================================
 
 BGM_CACHE_DIR = os.path.join(OUTPUT_DIR, "bgm_cache")
@@ -1408,13 +1674,18 @@ VOICE_PREVIEW_DIR = os.path.join(OUTPUT_DIR, "voice_previews")
 os.makedirs(BGM_CACHE_DIR, exist_ok=True)
 os.makedirs(VOICE_PREVIEW_DIR, exist_ok=True)
 
-DRAFTS = {}  # In-memory storyboard drafts (pruned to MAX_RETAINED_JOBS)
+DRAFTS = {}
 
 BUILTIN_BGMS = {
     "upbeat_comedy": {
         "label": "Upbeat Comedy",
         "mood": "Playful, bouncy rhythm",
         "lavfi": "aevalsrc='0.14*sin(2*PI*261.63*t)*abs(sin(2*PI*2*t))+0.10*sin(2*PI*329.63*t)*abs(sin(2*PI*4*t))+0.08*sin(2*PI*392.00*t)*abs(sin(2*PI*1*t))':s=24000:d=16",
+    },
+    "suspense_drama": {
+        "label": "Suspense Microdrama",
+        "mood": "Tense cinematic pulse for twists",
+        "lavfi": "aevalsrc='0.18*sin(2*PI*73.42*t)*(0.5+0.5*sin(2*PI*1.5*t))+0.10*sin(2*PI*110*t)*abs(sin(2*PI*0.5*t))+0.06*sin(2*PI*155.56*t)*(0.4+0.6*sin(2*PI*0.25*t))':s=24000:d=16",
     },
     "warm_story": {
         "label": "Warm Storytelling",
@@ -1439,8 +1710,8 @@ BUILTIN_BGMS = {
 }
 
 VOICE_PREVIEW_SAMPLES = {
-    "hi": "नमस्ते! आज हम एक शानदार कहानी और रील बनाने जा रहे हैं।",
-    "bn": "নমস্কার! আজ আমরা দারুণ একটা গল্প আর রিল বানাতে চলেছি।",
+    "hi": "नमस्ते! आज हम एक शानदार कहानी और माइक्रोड्रामा बनाने जा रहे हैं।",
+    "bn": "নমস্কার! আজ আমরা দারুণ একটা মাইক্রোড্রামা আর গল্প বানাতে চলেছি।",
     "ta": "வணக்கம்! இன்று நாம் ஒரு சுவாரஸ்யமான கதையை உருவாக்கப் போகிறோம்.",
     "te": "నమస్కారం! ఈరోజు మనం ఒక అద్భుతమైన కథను రూపొందించబోతున్నాం.",
     "mr": "नमस्कार! आज आपण एक छान गोष्ट आणि रील तयार करणार आहोत.",
@@ -1449,12 +1720,11 @@ VOICE_PREVIEW_SAMPLES = {
     "ml": "നമസ്കാരം! ഇന്ന് നമ്മൾ ഒരു മനോഹരമായ കഥ നിർമ്മിക്കാൻ പോകുകയാണ്.",
     "pa": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ! ਅੱਜ ਅਸੀਂ ਇੱਕ ਸ਼ਾਨਦਾਰ ਕਹਾਣੀ ਬਣਾਉਣ ਜਾ ਰਹੇ ਹਾਂ।",
     "sa": "नमस्ते! अद्य वयं एकां सुन्दरीं कथां रचयामः।",
-    "en": "Hello! Let us turn your script into an engaging story and animated reel.",
+    "en": "Hello! Let us turn your script into an engaging microdrama and animatic video.",
 }
 
 
 def get_or_generate_builtin_bgm(preset_id: str) -> str | None:
-    """Returns path to a cached built-in BGM wav file, generating it with FFmpeg on first use."""
     if not preset_id or preset_id == "none":
         return None
     cfg = BUILTIN_BGMS.get(preset_id)
@@ -1470,6 +1740,54 @@ def get_or_generate_builtin_bgm(preset_id: str) -> str | None:
         stderr=subprocess.DEVNULL,
     )
     return out_wav
+
+
+def apply_timestamped_soundtracks(final_audio: AudioSegment, cues: list, total_ms: int) -> AudioSegment:
+    """
+    Overlays user-scheduled built-in soundtracks (BGM) and SFX at exact timestamps.
+    Cue format: {"start": "00:05", "end": "00:18" (optional), "track": "suspense_drama"|"what_meme", "kind": "bgm"|"sfx", "volume_db": -18}
+    """
+    for item in cues:
+        if not isinstance(item, dict):
+            continue
+        track = str(item.get("track", "")).strip()
+        if not track or track == "none":
+            continue
+        start_ms = parse_timestamp_ms(item.get("start", 0))
+        if start_ms >= total_ms:
+            continue
+        kind = str(item.get("kind", "")).strip().lower()
+        if not kind:
+            kind = "bgm" if track in BUILTIN_BGMS else "sfx"
+        vol_db = item.get("volume_db")
+
+        if kind == "bgm" and track in BUILTIN_BGMS:
+            bgm_file = get_or_generate_builtin_bgm(track)
+            if not bgm_file or not os.path.exists(bgm_file):
+                continue
+            end_raw = item.get("end", "")
+            end_ms = parse_timestamp_ms(end_raw) if str(end_raw).strip() else total_ms
+            if end_ms <= start_ms:
+                end_ms = total_ms
+            seg_len = min(end_ms, total_ms) - start_ms
+            if seg_len < 200:
+                continue
+            seg = AudioSegment.from_file(bgm_file)
+            gain = float(vol_db) if vol_db is not None else -20.0
+            seg = seg + gain
+            looped = (seg * ((seg_len // max(len(seg), 1)) + 1))[:seg_len]
+            fade_ms = min(400, seg_len // 4)
+            looped = looped.fade_in(fade_ms).fade_out(fade_ms)
+            final_audio = final_audio.overlay(looped, position=start_ms)
+        else:
+            sfx_seg = get_or_generate_sfx(track, max_ms=5000)
+            if sfx_seg is None:
+                continue
+            if vol_db is not None:
+                # sfx_seg is already levelled to SFX_TARGET_DBFS; treat volume_db as relative trim (-20..+6)
+                sfx_seg = sfx_seg + max(-24.0, min(8.0, float(vol_db)))
+            final_audio = final_audio.overlay(sfx_seg, position=min(start_ms, max(0, total_ms - 150)))
+    return final_audio
 
 
 @app.get("/api/bgm-library")
@@ -1490,6 +1808,48 @@ def preview_builtin_bgm(preset_id: str):
     return FileResponse(path, media_type="audio/wav", filename=f"{preset_id}.wav")
 
 
+@app.get("/api/sfx-preview/{cue}")
+def preview_sfx_cue(cue: str):
+    safe_cue = re.sub(r"[^a-zA-Z0-9_-]", "", cue)
+    if not safe_cue or safe_cue == "none":
+        raise HTTPException(status_code=404, detail="SFX not found")
+    custom_path = find_sfx_file(safe_cue)
+    if custom_path and os.path.exists(custom_path):
+        media = "audio/wav" if custom_path.lower().endswith(".wav") else "audio/mpeg"
+        return FileResponse(custom_path, media_type=media, filename=os.path.basename(custom_path))
+    seg = get_or_generate_sfx(safe_cue)
+    if seg is None:
+        raise HTTPException(status_code=404, detail="SFX not available")
+    cached_wav = os.path.join(SFX_CACHE_DIR, f"{safe_cue}.wav")
+    if os.path.exists(cached_wav):
+        return FileResponse(cached_wav, media_type="audio/wav", filename=f"{safe_cue}.wav")
+    raise HTTPException(status_code=404, detail="SFX preview unavailable")
+
+
+@app.get("/api/download-audio/{job_id}")
+def download_mixed_audio(job_id: str):
+    job = JOBS.get(job_id)
+    if not job or not job.get("audio_file") or not os.path.exists(job["audio_file"]):
+        raise HTTPException(status_code=404, detail="Mixed audio file not ready")
+    return FileResponse(
+        job["audio_file"],
+        media_type="audio/mpeg",
+        filename=f"MixedAudio_{job_id}.mp3",
+    )
+
+
+@app.get("/api/download-voice/{job_id}")
+def download_voice_only(job_id: str):
+    job = JOBS.get(job_id)
+    if not job or not job.get("voice_file") or not os.path.exists(job["voice_file"]):
+        raise HTTPException(status_code=404, detail="Voiceover file not ready")
+    return FileResponse(
+        job["voice_file"],
+        media_type="audio/mpeg",
+        filename=f"Voiceover_{job_id}.mp3",
+    )
+
+
 class VoicePreviewRequest(BaseModel):
     voice: str = "Amit"
     target_lang: str = "hi"
@@ -1497,7 +1857,7 @@ class VoicePreviewRequest(BaseModel):
 
 @app.post("/api/preview-voice")
 def preview_voice(req: VoicePreviewRequest, x_passcode: str = Header(default="")):
-    if x_passcode != TEAM_PASSCODE:
+    if not _authorized(x_passcode):
         raise HTTPException(status_code=401, detail="Invalid team passcode")
     safe_voice = re.sub(r"[^a-zA-Z0-9_-]", "", req.voice) or "Amit"
     safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", req.target_lang) or "hi"
@@ -1524,70 +1884,127 @@ class DraftStoryboardRequest(BaseModel):
     preview: bool = True
 
 
+def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRequest):
+    try:
+        tone_key = req.reel_tone.lower().strip()
+        if tone_key not in TONE_PRESETS:
+            tone_key = "solo"
+        preset = TONE_PRESETS[tone_key]
+        use_sfx = req.enable_sfx and preset.get("default_sfx_allowed", True)
+
+        raw_lines = [ln.strip() for ln in req.script_text.strip().splitlines() if ln.strip()]
+        stripped_lines, detected_speakers = detect_speaker_labels(raw_lines)
+        if detected_speakers:
+            chunks = stripped_lines
+            speakers = detected_speakers
+        else:
+            chunks = chunk_text(req.script_text.strip(), max_chars=220)
+            speakers = ["A"] * len(chunks)
+        if req.preview:
+            chunks = chunks[:4]
+            speakers = speakers[:4]
+        voice_b = pick_second_voice(req.target_lang, req.voice)
+
+        JOBS[job_id]["total"] = len(chunks)
+        JOBS[job_id]["status"] = "processing"
+
+        translate_headers = {
+            "Authorization": f"Bearer {BODHAN_TRANSLATE_KEY or BODHAN_API_KEY}",
+            "Content-Type": "application/json",
+        }
+
+        scenes = []
+        with httpx.Client(timeout=60.0) as client:
+            for idx, chunk in enumerate(chunks):
+                JOBS[job_id]["current"] = idx + 1
+                spoken_text = chunk
+                if req.mode == "translate":
+                    spoken_text = translate_chunk(client, chunk, req.target_lang, translate_headers, tone_key)
+
+                analysis = analyze_chunk_for_reel(
+                    client=client,
+                    text_chunk=spoken_text,
+                    target_lang=req.target_lang,
+                    visual_style=req.visual_style,
+                    tone_key=tone_key,
+                    num_scenes=1,
+                    want_video=True,
+                    enable_sfx=use_sfx,
+                )
+
+                prompt = (
+                    analysis["scene_prompts"][0]
+                    if analysis["scene_prompts"]
+                    else f"Expressive 2D Indian cartoon animatic frame, {CARTOON_BASE_STYLE}"
+                )
+                img_filename = f"{draft_id}_scene_{idx}.jpg"
+                img_path = os.path.join(OUTPUT_DIR, img_filename)
+                image_ok = False
+                try:
+                    generate_pollinations_image(client, prompt, img_path, req.aspect_ratio)
+                    image_ok = os.path.exists(img_path)
+                except Exception:
+                    image_ok = False
+
+                quoted_src = extract_quoted_dialogues(spoken_text)
+                quoted_rom = extract_quoted_dialogues(analysis["romanized_text"])
+                caption_text = quoted_rom or quoted_src
+
+                spk = speakers[idx] if idx < len(speakers) else "A"
+                sc_voice = voice_b if spk == "B" else req.voice
+                emo, inten = heuristic_emotion(spoken_text)
+                pitch_st = SPEAKER_B_PITCH_ST if (spk == "B" and voice_b == req.voice) else 0.0
+                scenes.append({
+                    "id": f"sc_{idx + 1}",
+                    "text": spoken_text,
+                    "caption": caption_text,
+                    "voice": sc_voice,
+                    "speaker": spk,
+                    "emotion": emo,
+                    "intensity": inten,
+                    "pitch_st": pitch_st,
+                    "sfx_cue": analysis["sfx_cue"] if (0 < idx < len(chunks) - 1) else "none",
+                    "visual_prompt": prompt,
+                    "image_file": img_filename if image_ok else "",
+                    "image_url": f"/api/scene-image/{draft_id}/{img_filename}" if image_ok else "",
+                })
+
+        DRAFTS[draft_id] = {
+            "draft_id": draft_id,
+            "aspect_ratio": req.aspect_ratio,
+            "scenes": scenes,
+        }
+        JOBS[job_id]["draft_id"] = draft_id
+        JOBS[job_id]["scenes"] = scenes
+        JOBS[job_id]["status"] = "completed"
+    except Exception as e:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(e)
+
+
 @app.post("/api/draft-storyboard")
-def draft_storyboard(req: DraftStoryboardRequest, x_passcode: str = Header(default="")):
-    if x_passcode != TEAM_PASSCODE:
+def draft_storyboard(
+    req: DraftStoryboardRequest,
+    background_tasks: BackgroundTasks,
+    x_passcode: str = Header(default=""),
+):
+    if not _authorized(x_passcode):
         raise HTTPException(status_code=401, detail="Invalid team passcode")
-    raw_text = req.script_text.strip()
-    if not raw_text:
+    if not req.script_text.strip():
         raise HTTPException(status_code=400, detail="Script text cannot be empty")
 
-    tone_key = req.reel_tone.lower().strip()
-    if tone_key not in TONE_PRESETS:
-        tone_key = "solo"
-    preset = TONE_PRESETS[tone_key]
-    use_sfx = req.enable_sfx and preset.get("default_sfx_allowed", True)
-
-    chunks = chunk_text(raw_text, max_chars=220)
-    if req.preview:
-        chunks = chunks[:4]
-
+    _prune_old_jobs()
+    job_id = f"dr_{uuid.uuid4().hex[:8]}"
     draft_id = str(uuid.uuid4())[:8]
-    translate_headers = {
-        "Authorization": f"Bearer {BODHAN_TRANSLATE_KEY or BODHAN_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    scenes = []
-    with httpx.Client(timeout=60.0) as client:
-        for idx, chunk in enumerate(chunks):
-            spoken_text = chunk
-            if req.mode == "translate":
-                spoken_text = translate_chunk(client, chunk, req.target_lang, translate_headers, tone_key)
-
-            analysis = analyze_chunk_for_reel(
-                client=client,
-                text_chunk=spoken_text,
-                target_lang=req.target_lang,
-                visual_style=req.visual_style,
-                tone_key=tone_key,
-                num_scenes=1,
-                want_video=True,
-                enable_sfx=use_sfx,
-            )
-
-            prompt = analysis["scene_prompts"][0] if analysis["scene_prompts"] else f"Expressive 2D Indian cartoon scene, {CARTOON_BASE_STYLE}"
-            img_filename = f"{draft_id}_scene_{idx}.jpg"
-            img_path = os.path.join(OUTPUT_DIR, img_filename)
-            generate_pollinations_image(client, prompt, img_path, req.aspect_ratio)
-
-            scenes.append({
-                "id": f"sc_{idx + 1}",
-                "text": spoken_text,
-                "caption": analysis["romanized_text"],
-                "voice": req.voice,
-                "sfx_cue": analysis["sfx_cue"] if (0 < idx < len(chunks) - 1) else "none",
-                "visual_prompt": prompt,
-                "image_file": img_filename,
-                "image_url": f"/api/scene-image/{draft_id}/{img_filename}",
-            })
-
-    DRAFTS[draft_id] = {
+    JOBS[job_id] = {
+        "status": "queued",
+        "current": 0,
+        "total": 0,
         "draft_id": draft_id,
-        "aspect_ratio": req.aspect_ratio,
-        "scenes": scenes,
+        "scenes": [],
     }
-    return {"draft_id": draft_id, "scenes": scenes}
+    background_tasks.add_task(_run_draft_storyboard_job, job_id, draft_id, req)
+    return {"job_id": job_id, "draft_id": draft_id}
 
 
 @app.get("/api/scene-image/{draft_id}/{filename}")
@@ -1607,7 +2024,7 @@ class RegenerateImageRequest(BaseModel):
 
 @app.post("/api/regenerate-scene-image")
 def regenerate_scene_image(req: RegenerateImageRequest, x_passcode: str = Header(default="")):
-    if x_passcode != TEAM_PASSCODE:
+    if not _authorized(x_passcode):
         raise HTTPException(status_code=401, detail="Invalid team passcode")
     img_filename = f"{req.draft_id}_regen_{uuid.uuid4().hex[:6]}.jpg"
     img_path = os.path.join(OUTPUT_DIR, img_filename)
@@ -1635,6 +2052,8 @@ def process_storyboard_job(
     burn_subtitles: bool,
     aspect_ratio: str,
     caption_style: str,
+    soundtrack_cues: list | None = None,
+    quotes_only_srt: bool = True,
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -1663,11 +2082,12 @@ def process_storyboard_job(
         with httpx.Client(timeout=60.0) as client:
             for idx, sc in enumerate(scenes):
                 JOBS[job_id]["current"] = idx + 1
-                spoken = str(sc.get("text", "")).strip()
-                if not spoken:
+                raw_text = str(sc.get("text", "")).strip()
+                if not raw_text:
                     continue
+                spoken_clean = clean_for_tts(raw_text) or raw_text
                 voice_name = str(sc.get("voice", "Amit")).strip() or "Amit"
-                wav_bytes = synthesize_bodhan_tts(client, spoken, voice_name, target_lang, headers)
+                wav_bytes = synthesize_bodhan_tts(client, spoken_clean, voice_name, target_lang, headers)
 
                 wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_sb_{idx}.wav")
                 with open(wav_path, "wb") as f:
@@ -1679,12 +2099,26 @@ def process_storyboard_job(
                 chunk_start_ms = intro_ms + len(full_narration)
                 chunk_end_ms = chunk_start_ms + seg_ms
 
-                caption_text = str(sc.get("caption", "")).strip() or spoken
-                chunk_timings.append({
-                    "start_ms": chunk_start_ms,
-                    "end_ms": chunk_end_ms,
-                    "text": caption_text,
-                })
+                # SRT & captions: strictly show ONLY dialogues inside "" when quotes_only_srt is True
+                explicit_cap = str(sc.get("caption", "")).strip()
+                if quotes_only_srt:
+                    quoted_from_text = extract_quoted_dialogues(raw_text)
+                    quoted_from_cap = extract_quoted_dialogues(explicit_cap)
+                    if quoted_from_cap:
+                        caption_text = quoted_from_cap
+                    elif quoted_from_text:
+                        caption_text = explicit_cap if explicit_cap else quoted_from_text
+                    else:
+                        caption_text = ""
+                else:
+                    caption_text = explicit_cap or spoken_clean
+
+                if caption_text.strip():
+                    chunk_timings.append({
+                        "start_ms": chunk_start_ms,
+                        "end_ms": chunk_end_ms,
+                        "text": caption_text.strip(),
+                    })
 
                 cue = str(sc.get("sfx_cue", "none")).strip().lower()
                 effective_pause_ms = base_pause_ms
@@ -1701,7 +2135,10 @@ def process_storyboard_job(
                     img_file = os.path.basename(str(sc.get("image_file", "")))
                     img_path = os.path.join(OUTPUT_DIR, img_file) if img_file else ""
                     if not img_path or not os.path.exists(img_path):
-                        prompt = str(sc.get("visual_prompt", "")).strip() or f"2D Indian cartoon scene, {CARTOON_BASE_STYLE}"
+                        prompt = (
+                            str(sc.get("visual_prompt", "")).strip()
+                            or f"2D Indian cartoon animatic scene, {CARTOON_BASE_STYLE}"
+                        )
                         img_path = os.path.join(OUTPUT_DIR, f"{job_id}_sb_gen_{idx}.jpg")
                         generate_pollinations_image(client, prompt, img_path, aspect_ratio)
                     image_paths.append(img_path)
@@ -1721,6 +2158,15 @@ def process_storyboard_job(
             outro_ms = max(outro_ms, len(outro_laugh) + 400)
 
         total_ms = len(full_narration) + intro_ms + outro_ms
+
+        # Always save pure created voiceover MP3 alongside the animatic video
+        out_voice_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}_voice.mp3")
+        AudioSegment.silent(duration=intro_ms).append(full_narration, crossfade=0).export(
+            out_voice_mp3, format="mp3", bitrate="160k"
+        )
+        JOBS[job_id]["voice_file"] = out_voice_mp3
+        JOBS[job_id]["has_voice"] = True
+
         if bgm_path and os.path.exists(bgm_path):
             bgm = AudioSegment.from_file(bgm_path) + bgm_db
             bgm_looped = (
@@ -1732,6 +2178,10 @@ def process_storyboard_job(
             del bgm, bgm_looped
         else:
             final_audio = AudioSegment.silent(duration=total_ms).overlay(full_narration, position=intro_ms)
+
+        # Apply timestamped inbuilt soundtracks & SFX cues
+        if soundtrack_cues:
+            final_audio = apply_timestamped_soundtracks(final_audio, soundtrack_cues, total_ms)
 
         for pos_ms, cue in sfx_events:
             sfx_seg = get_or_generate_sfx(cue)
@@ -1745,6 +2195,8 @@ def process_storyboard_job(
 
         out_mp3 = os.path.join(OUTPUT_DIR, f"{job_id}.mp3")
         final_audio.export(out_mp3, format="mp3", bitrate="192k")
+        JOBS[job_id]["audio_file"] = out_mp3
+        JOBS[job_id]["has_audio"] = True
 
         del full_narration, final_audio, outro_laugh
         gc.collect()
@@ -1761,14 +2213,12 @@ def process_storyboard_job(
                 output_mp4=out_mp4,
                 job_id=job_id,
                 transitions=preset["transitions"],
-                ass_path=out_ass if burn_subtitles else None,
+                ass_path=out_ass if (burn_subtitles and srt_entries) else None,
                 tone_key=tone_key,
                 aspect_ratio=aspect_ratio,
             )
             if os.path.exists(out_ass):
                 os.remove(out_ass)
-            if os.path.exists(out_mp3):
-                os.remove(out_mp3)
             JOBS[job_id]["file"] = out_mp4
         else:
             JOBS[job_id]["file"] = out_mp3
@@ -1799,9 +2249,11 @@ async def render_storyboard(
     burn_subtitles: bool = Form(True),
     aspect_ratio: str = Form("9:16"),
     caption_style: str = Form("yellow_pop"),
+    soundtrack_cues_json: str = Form("[]"),
+    quotes_only_srt: bool = Form(True),
     x_passcode: str = Header(default=""),
 ):
-    if x_passcode != TEAM_PASSCODE:
+    if not _authorized(x_passcode):
         raise HTTPException(status_code=401, detail="Invalid team passcode")
 
     try:
@@ -1810,6 +2262,13 @@ async def render_storyboard(
             raise ValueError("Empty scenes")
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid scenes_json payload")
+
+    try:
+        soundtrack_cues = json.loads(soundtrack_cues_json) if soundtrack_cues_json else []
+        if not isinstance(soundtrack_cues, list):
+            soundtrack_cues = []
+    except Exception:
+        soundtrack_cues = []
 
     _prune_old_jobs()
     job_id = str(uuid.uuid4())[:8]
@@ -1824,7 +2283,14 @@ async def render_storyboard(
     elif bgm_preset and bgm_preset != "none":
         bgm_path = get_or_generate_builtin_bgm(bgm_preset)
 
-    JOBS[job_id] = {"status": "queued", "current": 0, "total": len(scenes), "has_srt": False}
+    JOBS[job_id] = {
+        "status": "queued",
+        "current": 0,
+        "total": len(scenes),
+        "has_srt": False,
+        "has_audio": False,
+        "has_voice": False,
+    }
     background_tasks.add_task(
         process_storyboard_job,
         job_id,
@@ -1839,5 +2305,7 @@ async def render_storyboard(
         burn_subtitles,
         aspect_ratio,
         caption_style,
+        soundtrack_cues,
+        quotes_only_srt,
     )
     return {"job_id": job_id}
