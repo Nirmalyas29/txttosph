@@ -1979,7 +1979,7 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
         tone_key = req.reel_tone.lower().strip()
         if tone_key not in TONE_PRESETS:
             tone_key = "solo"
-        mytho = is_mythology_context(req.idea, tone_key, req.visual_style)
+        mytho = is_mythology_context(req.script_text, tone_key, req.visual_style)
         if mytho:
             tone_key = "devotional"
         preset = TONE_PRESETS[tone_key]
@@ -2635,8 +2635,11 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
         tone_key = req.reel_tone.lower().strip()
         if tone_key not in TONE_PRESETS:
             tone_key = "solo"
+        mytho = is_mythology_context(req.idea, tone_key, req.visual_style)
+        if mytho:
+            tone_key = "devotional"
         preset = TONE_PRESETS[tone_key]
-        use_sfx = req.enable_sfx and preset.get("default_sfx_allowed", True)
+        use_sfx = bool(req.enable_sfx) and (not mytho) and preset.get("default_sfx_allowed", True)
 
         real_sfx = available_real_sfx()
         sfx_list = list(real_sfx.keys()) if real_sfx else [c for c in VALID_SFX_CUES if c not in ("none", "laugh")]
