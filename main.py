@@ -1189,10 +1189,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             )
 
 
+_CF_LAST_CALL = 0.0
+_CF_MIN_INTERVAL = 1.2
+
+
 def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
     """Generates a 2D cartoon frame via Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)."""
+    global _CF_LAST_CALL
     if not (CF_ACCOUNT_ID and CF_API_TOKEN):
-        return False
+        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN")
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:1800]
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
@@ -1202,12 +1207,20 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
     }
     payload = {"prompt": clean_prompt, "steps": 4}
     last_err = None
-    for attempt in range(2):
+    backoff = [4.0, 9.0, 16.0]
+    for attempt in range(4):
+        elapsed = time.time() - _CF_LAST_CALL
+        if elapsed < _CF_MIN_INTERVAL:
+            time.sleep(_CF_MIN_INTERVAL - elapsed)
         try:
+            _CF_LAST_CALL = time.time()
             res = client.post(url, headers=headers, json=payload, timeout=90.0)
-            if res.status_code == 429 and attempt == 0:
-                time.sleep(3.0)
-                continue
+            if res.status_code in (429, 500, 502, 503, 504):
+                last_err = RuntimeError(f"Cloudflare HTTP {res.status_code}: {res.text[:200]}")
+                if attempt < 3:
+                    time.sleep(backoff[min(attempt, len(backoff) - 1)])
+                    continue
+                raise last_err
             if res.status_code >= 400:
                 try:
                     err_json = res.json()
@@ -1215,21 +1228,44 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
                 except Exception:
                     err_detail = res.text[:250]
                 raise RuntimeError(f"Cloudflare HTTP {res.status_code}: {err_detail}")
-            data = res.json()
-            b64_img = (data.get("result") or {}).get("image")
-            if b64_img:
-                img_bytes = base64.b64decode(b64_img)
-                if len(img_bytes) > 2000:
-                    with open(output_path, "wb") as f:
-                        f.write(img_bytes)
+
+            ctype = (res.headers.get("content-type") or "").lower()
+            img_bytes = b""
+            if "image/" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P", b"RI"):
+                img_bytes = res.content
+            else:
+                data = res.json()
+                res_obj = data.get("result")
+                b64_img = ""
+                if isinstance(res_obj, dict):
+                    b64_img = res_obj.get("image") or res_obj.get("b64_json") or ""
+                elif isinstance(res_obj, str):
+                    b64_img = res_obj
+                if b64_img:
+                    if "," in b64_img and b64_img.startswith("data:"):
+                        b64_img = b64_img.split(",", 1)[1]
+                    img_bytes = base64.b64decode(b64_img)
+                else:
+                    last_err = RuntimeError(
+                        f"Cloudflare returned no image (keys={list(data.keys())}, errors={str(data.get('errors', ''))[:160]})"
+                    )
+                    continue
+
+            if len(img_bytes) > 2000:
+                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+                with open(output_path, "wb") as f:
+                    f.write(img_bytes)
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    print(f"[CF_IMAGE] Saved {output_path} ({os.path.getsize(output_path)} bytes)")
                     return True
-            last_err = RuntimeError(f"Cloudflare returned no image: {str(data.get('errors', ''))[:160]}")
+            last_err = RuntimeError(f"Cloudflare image too small ({len(img_bytes)} bytes)")
         except Exception as e:
             last_err = e
+            print(f"[CF_IMAGE] Attempt {attempt + 1} failed: {e}")
+            if attempt < 3:
+                time.sleep(2.0 * (attempt + 1))
             continue
-    if last_err:
-        raise last_err
-    return False
+    raise last_err or RuntimeError("Cloudflare image generation failed with empty output")
 
 
 def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
@@ -1238,9 +1274,12 @@ def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: 
     if CF_ACCOUNT_ID and CF_API_TOKEN:
         try:
             if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
-                return
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return
+                raise RuntimeError(f"Cloudflare succeeded but file missing or empty: {output_path}")
         except Exception as e:
             cf_err = e
+            print(f"[IMAGE_GEN] Cloudflare failed for {os.path.basename(output_path)}: {e}")
 
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:450]
@@ -1329,13 +1368,19 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
         f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={ar['w']}x{ar['h']}:fps={fps},"
         "eq=saturation=1.12:contrast=1.05,vignette=PI/6,setpts=PTS-STARTPTS,format=yuv420p"
     )
+    if not img_path or not os.path.exists(img_path) or os.path.getsize(img_path) <= 2000:
+        raise RuntimeError(f"Missing or empty scene image before render (scene {clip_index + 1}): {img_path}")
     cmd = [
         "ffmpeg", "-y", "-i", img_path, "-vf", vf,
         "-t", f"{duration:.3f}",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-threads", "1", "-an", output_clip,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        err_tail = (e.stderr or b"").decode("utf-8", errors="replace")[-400:]
+        raise RuntimeError(f"FFmpeg Ken Burns failed on scene {clip_index + 1}: {err_tail}")
 
 
 def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade: float, out_path: str) -> int:
@@ -1365,13 +1410,17 @@ def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade
         if i < len(inputs) - 1:
             offset += durs[i]
     filters.append(f"[{prev}]format=yuv420p[vout]")
-    subprocess.run([
-        "ffmpeg", "-y", *in_args,
-        "-filter_complex", ";".join(filters),
-        "-map", "[vout]",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-        "-threads", "1", "-an", out_path,
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run([
+            "ffmpeg", "-y", *in_args,
+            "-filter_complex", ";".join(filters),
+            "-map", "[vout]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+            "-threads", "1", "-an", out_path,
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        err_tail = (e.stderr or b"").decode("utf-8", errors="replace")[-400:]
+        raise RuntimeError(f"FFmpeg xfade transition failed: {err_tail}")
     return counter
 
 
@@ -2134,10 +2183,12 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
                 image_ok = False
                 try:
                     generate_pollinations_image(client, prompt, img_path, req.aspect_ratio)
-                    image_ok = os.path.exists(img_path)
+                    image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
+                    if not image_ok:
+                        JOBS[job_id]["image_error"] = f"Scene {idx + 1} image file missing or empty"
                 except Exception as img_err:
                     image_ok = False
-                    JOBS[job_id]["image_error"] = str(img_err)[:200]
+                    JOBS[job_id]["image_error"] = f"Scene {idx + 1}: {str(img_err)[:200]}"
 
                 quoted_src = extract_quoted_dialogues(spoken_text)
                 quoted_rom = extract_quoted_dialogues(analysis["romanized_text"])
@@ -2169,7 +2220,7 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
         }
         JOBS[job_id]["draft_id"] = draft_id
         JOBS[job_id]["scenes"] = scenes
-        if scenes and not any(s.get("image_url") for s in scenes) and JOBS[job_id].get("image_error"):
+        if scenes and not all(s.get("image_url") for s in scenes) and JOBS[job_id].get("image_error"):
             JOBS[job_id]["status"] = "failed"
             JOBS[job_id]["error"] = f"Image generation failed: {JOBS[job_id]['image_error']}"
         else:
@@ -2350,13 +2401,15 @@ def process_storyboard_job(
                 if output_format == "video":
                     img_file = os.path.basename(str(sc.get("image_file", "")))
                     img_path = os.path.join(OUTPUT_DIR, img_file) if img_file else ""
-                    if not img_path or not os.path.exists(img_path):
+                    if not img_path or not os.path.exists(img_path) or os.path.getsize(img_path) <= 2000:
                         prompt = (
                             str(sc.get("visual_prompt", "")).strip()
                             or f"2D Indian cartoon animatic scene, {CARTOON_BASE_STYLE}"
                         )
                         img_path = os.path.join(OUTPUT_DIR, f"{job_id}_sb_gen_{idx}.jpg")
                         generate_pollinations_image(client, prompt, img_path, aspect_ratio)
+                    if not os.path.exists(img_path) or os.path.getsize(img_path) <= 2000:
+                        raise RuntimeError(f"Scene {idx + 1} image failed to save on disk")
                     image_paths.append(img_path)
                     scene_durations.append(chunk_sec)
                     if enable_lipsync:
@@ -2869,10 +2922,12 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 image_ok = False
                 try:
                     generate_pollinations_image(client, vprompt, img_path, req.aspect_ratio)
-                    image_ok = os.path.exists(img_path)
+                    image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
+                    if not image_ok:
+                        JOBS[job_id]["image_error"] = f"Scene {idx + 1} image file missing or empty"
                 except Exception as img_err:
                     image_ok = False
-                    JOBS[job_id]["image_error"] = str(img_err)[:200]
+                    JOBS[job_id]["image_error"] = f"Scene {idx + 1}: {str(img_err)[:200]}"
 
                 char_name = str(item.get("character", "")).strip() or f"Char_{idx + 1}"
                 char_key = (sc_voice, char_name.lower())
@@ -2906,7 +2961,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
         JOBS[job_id]["draft_id"] = draft_id
         JOBS[job_id]["scenes"] = scenes
         JOBS[job_id]["script_text"] = "\n".join(script_lines)
-        if scenes and not any(s.get("image_url") for s in scenes) and JOBS[job_id].get("image_error"):
+        if scenes and not all(s.get("image_url") for s in scenes) and JOBS[job_id].get("image_error"):
             JOBS[job_id]["status"] = "failed"
             JOBS[job_id]["error"] = f"Scenes drafted, but image generation failed: {JOBS[job_id]['image_error']}"
         else:
