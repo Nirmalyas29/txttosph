@@ -33,13 +33,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-BODHAN_API_KEY = os.getenv("BODHAN_API_KEY", "")
-BODHAN_TRANSLATE_KEY = os.getenv("BODHAN_TRANSLATE_KEY", "")
-TEAM_PASSCODE = os.getenv("TEAM_PASSCODE", "myteam123")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
-CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID") or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
-CF_API_TOKEN = os.getenv("CF_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN", "")
+def _clean_env(*names: str, default: str = "") -> str:
+    for n in names:
+        val = (os.getenv(n) or "").strip().strip('"').strip("'")
+        if val:
+            return val
+    return default
+
+
+BODHAN_API_KEY = _clean_env("BODHAN_API_KEY")
+BODHAN_TRANSLATE_KEY = _clean_env("BODHAN_TRANSLATE_KEY")
+TEAM_PASSCODE = _clean_env("TEAM_PASSCODE", default="myteam123")
+GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
+POLLINATIONS_API_KEY = _clean_env("POLLINATIONS_API_KEY")
+CF_ACCOUNT_ID = _clean_env("CF_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID")
+CF_API_TOKEN = _clean_env("CF_API_TOKEN", "CLOUDFLARE_API_TOKEN")
 
 
 
@@ -502,7 +510,36 @@ def level_sfx(seg: AudioSegment, target_dbfs: float) -> AudioSegment:
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "Indic Book-to-AudioStory & Animated Reel Backend"}
+    cf_ready = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
+    return {
+        "status": "ok",
+        "service": "Indic Book-to-AudioStory & Animated Reel Backend",
+        "image_provider": "cloudflare" if cf_ready else "pollinations",
+        "cf_account_set": bool(CF_ACCOUNT_ID),
+        "cf_token_set": bool(CF_API_TOKEN),
+    }
+
+
+@app.get("/api/test-image")
+def test_image_provider():
+    """Quick diagnostic endpoint to verify Cloudflare Workers AI credentials and permissions."""
+    if not CF_ACCOUNT_ID or not CF_API_TOKEN:
+        return {
+            "ok": False,
+            "error": "Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment",
+            "cf_account_set": bool(CF_ACCOUNT_ID),
+            "cf_token_set": bool(CF_API_TOKEN),
+        }
+    test_path = os.path.join(OUTPUT_DIR, f"test_cf_{uuid.uuid4().hex[:6]}.jpg")
+    try:
+        with httpx.Client(timeout=45.0) as client:
+            ok = generate_cloudflare_image(client, "Cute 2D Indian cartoon sunrise over temple", test_path, "1:1")
+        size = os.path.getsize(test_path) if os.path.exists(test_path) else 0
+        if os.path.exists(test_path):
+            os.remove(test_path)
+        return {"ok": ok and size > 2000, "provider": "cloudflare", "bytes": size}
+    except Exception as e:
+        return {"ok": False, "provider": "cloudflare", "error": str(e)}
 
 
 @app.get("/api/presets")
@@ -1171,7 +1208,13 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
             if res.status_code == 429 and attempt == 0:
                 time.sleep(3.0)
                 continue
-            res.raise_for_status()
+            if res.status_code >= 400:
+                try:
+                    err_json = res.json()
+                    err_detail = err_json.get("errors") or err_json
+                except Exception:
+                    err_detail = res.text[:250]
+                raise RuntimeError(f"Cloudflare HTTP {res.status_code}: {err_detail}")
             data = res.json()
             b64_img = (data.get("result") or {}).get("image")
             if b64_img:
@@ -2126,7 +2169,11 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
         }
         JOBS[job_id]["draft_id"] = draft_id
         JOBS[job_id]["scenes"] = scenes
-        JOBS[job_id]["status"] = "completed"
+        if scenes and not any(s.get("image_url") for s in scenes) and JOBS[job_id].get("image_error"):
+            JOBS[job_id]["status"] = "failed"
+            JOBS[job_id]["error"] = f"Image generation failed: {JOBS[job_id]['image_error']}"
+        else:
+            JOBS[job_id]["status"] = "completed"
     except Exception as e:
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["error"] = str(e)
@@ -2859,7 +2906,11 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
         JOBS[job_id]["draft_id"] = draft_id
         JOBS[job_id]["scenes"] = scenes
         JOBS[job_id]["script_text"] = "\n".join(script_lines)
-        JOBS[job_id]["status"] = "completed"
+        if scenes and not any(s.get("image_url") for s in scenes) and JOBS[job_id].get("image_error"):
+            JOBS[job_id]["status"] = "failed"
+            JOBS[job_id]["error"] = f"Scenes drafted, but image generation failed: {JOBS[job_id]['image_error']}"
+        else:
+            JOBS[job_id]["status"] = "completed"
     except Exception as e:
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["error"] = str(e)
