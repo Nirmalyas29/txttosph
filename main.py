@@ -1210,6 +1210,7 @@ def build_reel_video(
     ass_path: str | None = None,
     tone_key: str = "solo",
     aspect_ratio: str = "9:16",
+    lipsync_meta: list | None = None,
 ):
     """
     Low-RAM Reel pipeline:
@@ -1238,6 +1239,17 @@ def build_reel_video(
                 render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
                 clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
                 render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
+                if lipsync_meta and gi < len(lipsync_meta) and lipsync_meta[gi]:
+                    meta = lipsync_meta[gi]
+                    ov_mov = os.path.join(OUTPUT_DIR, f"{job_id}_ls_{gi}.mov")
+                    ls_clip = os.path.join(OUTPUT_DIR, f"{job_id}_kbls_{gi}.mp4")
+                    temp_files.extend([ov_mov, ls_clip])
+                    if render_lipsync_overlay_mov(
+                        meta["rms"], meta["emotion"], meta["voice"], ov_mov, fps=12
+                    ) and overlay_lipsync_on_clip(clip_path, ov_mov, ls_clip, aspect_ratio):
+                        if os.path.exists(clip_path):
+                            os.remove(clip_path)
+                        clip_path = ls_clip
                 clips.append(clip_path)
                 temp_files.append(clip_path)
 
@@ -1312,6 +1324,7 @@ def process_job(
     caption_style: str = "yellow_pop",
     soundtrack_cues: list | None = None,
     quotes_only_srt: bool = True,
+    enable_lipsync: bool = True,
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -2076,6 +2089,7 @@ def process_storyboard_job(
         base_pause_ms = preset["pause_ms"]
         image_paths = []
         scene_durations = []
+        lipsync_meta = []
         chunk_timings = []
         sfx_events = []
 
@@ -2094,6 +2108,12 @@ def process_storyboard_job(
                     f.write(wav_bytes)
                 seg = AudioSegment.from_wav(wav_path)
                 os.remove(wav_path)
+                sc_emo = str(sc.get("emotion") or "").strip().lower()
+                sc_int = int(sc.get("intensity") or 2)
+                sc_pitch = float(sc.get("pitch_st") or 0.0)
+                if not sc_emo:
+                    sc_emo, sc_int = heuristic_emotion(spoken_clean)
+                seg = level_voice(apply_prosody(seg, sc_emo, sc_int, extra_pitch_st=sc_pitch))
 
                 seg_ms = len(seg)
                 chunk_start_ms = intro_ms + len(full_narration)
@@ -2128,8 +2148,18 @@ def process_storyboard_job(
                         sfx_events.append((chunk_end_ms + 80, cue))
                         effective_pause_ms = max(base_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
 
-                full_narration += seg + AudioSegment.silent(duration=effective_pause_ms)
-                chunk_sec = (seg_ms + effective_pause_ms) / 1000.0
+                target_dur_sec = sc.get("duration_sec")
+                if target_dur_sec:
+                    try:
+                        extra_ms = int(float(target_dur_sec) * 1000) - seg_ms
+                        if extra_ms > effective_pause_ms:
+                            effective_pause_ms = min(extra_ms, 6000)
+                    except Exception:
+                        pass
+
+                scene_audio = seg + AudioSegment.silent(duration=effective_pause_ms)
+                full_narration += scene_audio
+                chunk_sec = len(scene_audio) / 1000.0
 
                 if output_format == "video":
                     img_file = os.path.basename(str(sc.get("image_file", "")))
@@ -2143,6 +2173,14 @@ def process_storyboard_job(
                         generate_pollinations_image(client, prompt, img_path, aspect_ratio)
                     image_paths.append(img_path)
                     scene_durations.append(chunk_sec)
+                    if enable_lipsync:
+                        lipsync_meta.append({
+                            "rms": _extract_rms_envelope(scene_audio, fps=12),
+                            "emotion": sc_emo,
+                            "voice": voice_name,
+                        })
+                    else:
+                        lipsync_meta.append(None)
 
         srt_entries = build_subtitle_entries(chunk_timings)
         out_srt = os.path.join(OUTPUT_DIR, f"{job_id}.srt")
@@ -2216,6 +2254,7 @@ def process_storyboard_job(
                 ass_path=out_ass if (burn_subtitles and srt_entries) else None,
                 tone_key=tone_key,
                 aspect_ratio=aspect_ratio,
+                lipsync_meta=lipsync_meta if enable_lipsync else None,
             )
             if os.path.exists(out_ass):
                 os.remove(out_ass)
@@ -2251,6 +2290,7 @@ async def render_storyboard(
     caption_style: str = Form("yellow_pop"),
     soundtrack_cues_json: str = Form("[]"),
     quotes_only_srt: bool = Form(True),
+    enable_lipsync: bool = Form(True),
     x_passcode: str = Header(default=""),
 ):
     if not _authorized(x_passcode):
@@ -2307,5 +2347,380 @@ async def render_storyboard(
         caption_style,
         soundtrack_cues,
         quotes_only_srt,
+        enable_lipsync,
     )
     return {"job_id": job_id}
+
+
+# ============================================================================
+# OPTION A: 100% FREE 2D CARTOON AUDIO LIP-SYNC + ONE-CLICK AUTO-DRAFT DIRECTOR
+# ============================================================================
+
+def _extract_rms_envelope(seg: AudioSegment, fps: int = 12) -> list:
+    """Returns normalized 0.0..1.0 speech loudness per frame at `fps`."""
+    frame_ms = max(1, int(round(1000.0 / fps)))
+    n_frames = max(1, int(round(len(seg) / frame_ms)))
+    raw = []
+    for i in range(n_frames):
+        chunk = seg[i * frame_ms : (i + 1) * frame_ms]
+        raw.append(float(chunk.rms) if len(chunk) else 0.0)
+    peak = max(raw) if raw else 1.0
+    if peak < 1.0:
+        return [0.0] * n_frames
+    return [min(1.0, v / peak) for v in raw]
+
+
+def render_lipsync_overlay_mov(
+    rms_env: list,
+    emotion: str,
+    speaker_name: str,
+    out_mov: str,
+    fps: int = 12,
+    size: int = 200,
+) -> bool:
+    """
+    Renders a lightweight 2D cartoon speaking character overlay with audio-driven lip-sync
+    (4 mouth visemes), auto-blink, emotion eyebrows, and subtle head bob using Pillow + FFmpeg.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return False
+
+    # Pick consistent shirt/accent color from speaker name
+    palette = [
+        (229, 154, 60),   # warm amber
+        (94, 179, 246),   # sky blue
+        (236, 112, 149),  # coral pink
+        (110, 211, 154),  # mint green
+        (178, 134, 248),  # lavender
+    ]
+    accent = palette[sum(ord(c) for c in (speaker_name or "A")) % len(palette)]
+    skin = (242, 198, 158, 255)
+    hair = (34, 28, 36, 255)
+    ink = (22, 20, 26, 255)
+    white = (255, 255, 255, 255)
+    cheek = (240, 140, 140, 150)
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "rgba",
+        "-s", f"{size}x{size}",
+        "-r", str(fps),
+        "-i", "-",
+        "-c:v", "png",
+        "-threads", "1",
+        out_mov,
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        cx = size // 2
+        for idx, amp in enumerate(rms_env):
+            img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+
+            # Circular backdrop badge
+            d.ellipse([6, 6, size - 6, size - 6], fill=(16, 16, 22, 215), outline=(*accent, 255), width=4)
+
+            # Subtle head bob when speaking
+            bob = int(round(amp * 4.0)) if amp > 0.12 else 0
+            cy = size // 2 - 4 - bob
+
+            # Shoulders / shirt
+            d.chord([cx - 56, cy + 36, cx + 56, cy + 120], start=180, end=360, fill=(*accent, 255), outline=ink, width=3)
+
+            # Head
+            d.ellipse([cx - 42, cy - 46, cx + 42, cy + 44], fill=skin, outline=ink, width=3)
+
+            # Hair cap
+            d.chord([cx - 44, cy - 52, cx + 44, cy + 12], start=185, end=355, fill=hair, outline=ink, width=3)
+
+            # Rosy cheeks
+            d.ellipse([cx - 32, cy + 4, cx - 18, cy + 14], fill=cheek)
+            d.ellipse([cx + 18, cy + 4, cx + 32, cy + 14], fill=cheek)
+
+            # Auto-blink every ~3 seconds
+            blinking = (idx % (fps * 3)) in (fps * 3 - 2, fps * 3 - 1)
+            eye_y = cy - 6
+            if blinking:
+                d.line([cx - 24, eye_y, cx - 10, eye_y], fill=ink, width=3)
+                d.line([cx + 10, eye_y, cx + 24, eye_y], fill=ink, width=3)
+            elif emotion in ("happy", "laughing"):
+                d.arc([cx - 25, eye_y - 6, cx - 9, eye_y + 8], start=180, end=360, fill=ink, width=3)
+                d.arc([cx + 9, eye_y - 6, cx + 25, eye_y + 8], start=180, end=360, fill=ink, width=3)
+            else:
+                er = 8 if emotion in ("surprised", "scared") else 6
+                d.ellipse([cx - 17 - er, eye_y - er, cx - 17 + er, eye_y + er], fill=white, outline=ink, width=2)
+                d.ellipse([cx + 17 - er, eye_y - er, cx + 17 + er, eye_y + er], fill=white, outline=ink, width=2)
+                d.ellipse([cx - 19, eye_y - 2, cx - 13, eye_y + 4], fill=ink)
+                d.ellipse([cx + 13, eye_y - 2, cx + 19, eye_y + 4], fill=ink)
+
+            # Eyebrows by emotion
+            brow_y = cy - 20
+            if emotion == "angry":
+                d.line([cx - 26, brow_y - 3, cx - 8, brow_y + 4], fill=ink, width=3)
+                d.line([cx + 8, brow_y + 4, cx + 26, brow_y - 3], fill=ink, width=3)
+            elif emotion in ("sad", "scared"):
+                d.line([cx - 26, brow_y + 4, cx - 8, brow_y - 3], fill=ink, width=3)
+                d.line([cx + 8, brow_y - 3, cx + 26, brow_y + 4], fill=ink, width=3)
+            elif emotion in ("surprised", "excited"):
+                d.line([cx - 25, brow_y - 5, cx - 9, brow_y - 5], fill=ink, width=3)
+                d.line([cx + 9, brow_y - 5, cx + 25, brow_y - 5], fill=ink, width=3)
+            else:
+                d.line([cx - 24, brow_y, cx - 10, brow_y], fill=ink, width=3)
+                d.line([cx + 10, brow_y, cx + 24, brow_y], fill=ink, width=3)
+
+            # Audio-driven lip-sync mouth (4 visemes)
+            my = cy + 20
+            if amp < 0.12:
+                # Closed mouth
+                if emotion in ("happy", "excited", "laughing", "proud"):
+                    d.arc([cx - 14, my - 6, cx + 14, my + 8], start=10, end=170, fill=ink, width=3)
+                elif emotion in ("sad", "angry"):
+                    d.arc([cx - 12, my, cx + 12, my + 12], start=190, end=350, fill=ink, width=3)
+                else:
+                    d.line([cx - 12, my + 2, cx + 12, my + 2], fill=ink, width=3)
+            elif amp < 0.35:
+                # Half open
+                d.ellipse([cx - 12, my - 3, cx + 12, my + 9], fill=(155, 38, 52, 255), outline=ink, width=2)
+            elif amp < 0.65:
+                # Wide open
+                d.ellipse([cx - 15, my - 5, cx + 15, my + 13], fill=(140, 28, 44, 255), outline=ink, width=2)
+                d.chord([cx - 10, my + 3, cx + 10, my + 14], start=180, end=360, fill=(235, 110, 120, 255))
+            else:
+                # Loud / emphasis open
+                d.ellipse([cx - 17, my - 7, cx + 17, my + 16], fill=(130, 22, 38, 255), outline=ink, width=2)
+                d.rectangle([cx - 10, my - 6, cx + 10, my - 1], fill=white)
+                d.chord([cx - 11, my + 5, cx + 11, my + 17], start=180, end=360, fill=(240, 115, 125, 255))
+
+            proc.stdin.write(img.tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=60)
+        return proc.returncode == 0 and os.path.exists(out_mov)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False
+
+
+def overlay_lipsync_on_clip(base_clip: str, overlay_mov: str, out_clip: str, aspect_ratio: str = "9:16") -> bool:
+    """Composites the transparent 2D lip-sync character badge onto the scene clip."""
+    margin_bottom = 260 if aspect_ratio == "9:16" else (140 if aspect_ratio == "1:1" else 90)
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", base_clip,
+        "-i", overlay_mov,
+        "-filter_complex", f"[0:v][1:v]overlay=W-w-24:H-h-{margin_bottom}:shortest=1[vout]",
+        "-map", "[vout]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-threads", "1", "-an", out_clip,
+    ]
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        return os.path.exists(out_clip)
+    except Exception:
+        return False
+
+
+class AutoDraftScenesRequest(BaseModel):
+    idea: str
+    num_scenes: int = 5
+    duration_sec: int = 45
+    target_lang: str = "hi"
+    reel_tone: str = "comedy"
+    visual_style: str = "2D Indian Cartoon"
+    aspect_ratio: str = "9:16"
+    enable_sfx: bool = True
+
+
+def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesRequest):
+    try:
+        if not GEMINI_API_KEY:
+            raise RuntimeError("GEMINI_API_KEY is not configured on the Render server")
+
+        num_scenes = max(2, min(15, int(req.num_scenes)))
+        total_dur = max(15, min(300, int(req.duration_sec)))
+        avg_dur = round(total_dur / num_scenes, 1)
+
+        lang_name = LANG_NAMES.get(req.target_lang, req.target_lang)
+        voices = LANG_VOICES.get(req.target_lang, ["Amit", "Kavya"])
+        tone_key = req.reel_tone.lower().strip()
+        if tone_key not in TONE_PRESETS:
+            tone_key = "solo"
+        preset = TONE_PRESETS[tone_key]
+        use_sfx = req.enable_sfx and preset.get("default_sfx_allowed", True)
+
+        real_sfx = available_real_sfx()
+        sfx_list = list(real_sfx.keys()) if real_sfx else [c for c in VALID_SFX_CUES if c not in ("none", "laugh")]
+
+        JOBS[job_id]["total"] = num_scenes
+        JOBS[job_id]["status"] = "extracting"
+
+        prompt = (
+            f"You are an expert {lang_name} microdrama director and screenwriter.\n"
+            f"Follow the user's instructions below STRICTLY and literally.\n\n"
+            f"USER INSTRUCTIONS / STORY BRIEF:\n{req.idea.strip()}\n\n"
+            f"PRODUCTION SPECS:\n"
+            f"- Exact number of scenes: {num_scenes}\n"
+            f"- Total target duration: {total_dur} seconds (~{avg_dur}s per scene)\n"
+            f"- Language: natural spoken {lang_name} ({lang_name} script)\n"
+            f"- Available narrator voices for {lang_name}: {json.dumps(voices)} "
+            f"(cast different voices for different characters/genders in the story!)\n"
+            f"- Allowed emotions: {json.dumps(EMOTIONS)}\n"
+            f"- Allowed SFX cues: {json.dumps(['none'] + sfx_list)}\n"
+            f"- Visual style: {req.visual_style}, 2D Indian cartoon animatic\n\n"
+            f"CRITICAL RULES:\n"
+            f"1. NEVER write a joke, roast, or meta-commentary about the user's instructions. Write the ACTUAL story they asked for.\n"
+            f"2. Return ONLY a valid JSON array of EXACTLY {num_scenes} objects, with NO markdown fences and NO extra text.\n"
+            f"3. Each object MUST have these exact keys:\n"
+            f'   - "text": Brief [visual action] followed by spoken {lang_name} dialogue wrapped in double quotes \"...\".\n'
+            f'   - "caption": The spoken dialogue ONLY in casual Romanized/Hinglish English letters (no quotes, no action).\n'
+            f'   - "duration_sec": Number (seconds for this scene, summing to ~{total_dur}).\n'
+            f'   - "voice": One of {json.dumps(voices)} chosen to fit the character speaking in this scene.\n'
+            f'   - "emotion": One of {json.dumps(EMOTIONS)}.\n'
+            f'   - "intensity": Integer 1, 2, or 3.\n'
+            f'   - "sfx_cue": One of {json.dumps(["none"] + sfx_list)} (use "none" on most scenes, only where a moment truly lands).\n'
+            f'   - "visual_prompt": English 2D flat-vector Indian cartoon illustration prompt (20-35 words, NO text/letters, NO 3D, NO photorealism).'
+        )
+
+        headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+
+        raw_scenes = None
+        last_error = "No Gemini models responded"
+        with httpx.Client(timeout=60.0) as client:
+            for model in GEMINI_MODELS:
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    res = client.post(url, headers=headers, json=payload)
+                    if res.status_code == 200:
+                        data = res.json()
+                        candidates = data.get("candidates") or []
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts") or []
+                            txt = "".join(str(p.get("text", "")) for p in parts).strip()
+                            txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.MULTILINE).strip()
+                            parsed = json.loads(txt)
+                            if isinstance(parsed, list) and len(parsed) > 0:
+                                raw_scenes = parsed[:num_scenes]
+                                break
+                        last_error = f"{model}: invalid JSON array"
+                    else:
+                        last_error = f"{model}: HTTP {res.status_code} {res.text[:160]}"
+                except Exception as e:
+                    last_error = f"{model}: {str(e)[:160]}"
+                    continue
+
+            if not raw_scenes:
+                raise RuntimeError(f"Auto-draft failed ({last_error})")
+
+            JOBS[job_id]["status"] = "processing"
+            JOBS[job_id]["total"] = len(raw_scenes)
+            scenes = []
+            script_lines = []
+
+            for idx, item in enumerate(raw_scenes):
+                JOBS[job_id]["current"] = idx + 1
+                if not isinstance(item, dict):
+                    continue
+                txt = str(item.get("text", "")).strip()
+                if not txt:
+                    continue
+                script_lines.append(txt)
+
+                sc_voice = str(item.get("voice", voices[0])).strip()
+                if sc_voice not in voices:
+                    sc_voice = voices[idx % len(voices)]
+
+                sc_emo = str(item.get("emotion", "neutral")).strip().lower()
+                if sc_emo not in EMOTIONS:
+                    sc_emo, _ = heuristic_emotion(txt)
+
+                try:
+                    sc_int = max(1, min(3, int(item.get("intensity", 2))))
+                except Exception:
+                    sc_int = 2
+
+                try:
+                    sc_dur = max(2.0, min(30.0, float(item.get("duration_sec", avg_dur))))
+                except Exception:
+                    sc_dur = avg_dur
+
+                sc_sfx = str(item.get("sfx_cue", "none")).strip().lower()
+                if not use_sfx or sc_sfx not in sfx_list:
+                    sc_sfx = "none"
+
+                cap = str(item.get("caption", "")).strip()
+                if not cap:
+                    cap = extract_quoted_dialogues(txt)
+
+                vprompt = str(item.get("visual_prompt", "")).strip()
+                if not vprompt:
+                    vprompt = f"Expressive 2D Indian cartoon animatic scene, {preset['visual_direction']}"
+                if "2D" not in vprompt and "cartoon" not in vprompt.lower():
+                    vprompt = f"{vprompt}, {CARTOON_BASE_STYLE}"
+
+                img_filename = f"{draft_id}_scene_{idx}.jpg"
+                img_path = os.path.join(OUTPUT_DIR, img_filename)
+                image_ok = False
+                try:
+                    generate_pollinations_image(client, vprompt, img_path, req.aspect_ratio)
+                    image_ok = os.path.exists(img_path)
+                except Exception:
+                    image_ok = False
+
+                scenes.append({
+                    "id": f"sc_{idx + 1}",
+                    "text": txt,
+                    "caption": cap,
+                    "duration_sec": round(sc_dur, 1),
+                    "voice": sc_voice,
+                    "emotion": sc_emo,
+                    "intensity": sc_int,
+                    "sfx_cue": sc_sfx,
+                    "visual_prompt": vprompt,
+                    "image_file": img_filename if image_ok else "",
+                    "image_url": f"/api/scene-image/{draft_id}/{img_filename}" if image_ok else "",
+                })
+
+        DRAFTS[draft_id] = {
+            "draft_id": draft_id,
+            "aspect_ratio": req.aspect_ratio,
+            "scenes": scenes,
+        }
+        JOBS[job_id]["draft_id"] = draft_id
+        JOBS[job_id]["scenes"] = scenes
+        JOBS[job_id]["script_text"] = "\n".join(script_lines)
+        JOBS[job_id]["status"] = "completed"
+    except Exception as e:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(e)
+
+
+@app.post("/api/auto-draft-scenes")
+def auto_draft_scenes(
+    req: AutoDraftScenesRequest,
+    background_tasks: BackgroundTasks,
+    x_passcode: str = Header(default=""),
+):
+    if not _authorized(x_passcode):
+        raise HTTPException(status_code=401, detail="Invalid team passcode")
+    if not req.idea.strip():
+        raise HTTPException(status_code=400, detail="Please enter an idea or story brief first")
+
+    _prune_old_jobs()
+    job_id = f"ad_{uuid.uuid4().hex[:8]}"
+    draft_id = str(uuid.uuid4())[:8]
+    JOBS[job_id] = {
+        "status": "queued",
+        "current": 0,
+        "total": max(2, min(15, int(req.num_scenes))),
+        "draft_id": draft_id,
+        "scenes": [],
+    }
+    background_tasks.add_task(_run_auto_draft_scenes_job, job_id, draft_id, req)
+    return {"job_id": job_id, "draft_id": draft_id}

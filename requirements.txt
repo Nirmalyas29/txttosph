@@ -6,3 +6,4 @@ pydub
 pymupdf
 ebooklib
 beautifulsoup4
+Pillow
