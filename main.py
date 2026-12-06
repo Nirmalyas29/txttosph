@@ -236,7 +236,7 @@ def apply_prosody(seg: AudioSegment, emotion: str, intensity: int = 2, extra_pit
     prof = EMOTION_PROSODY.get(emotion, EMOTION_PROSODY["neutral"])
     k = {1: 0.6, 2: 1.0, 3: 1.4}.get(intensity, 1.0)
     speed = max(0.8, min(1.25, 1.0 + (prof["speed"] - 1.0) * k))
-    st = max(-4.0, min(4.0, prof["pitch"] * k + extra_pitch_st))
+    st = max(-5.0, min(5.0, prof["pitch"] * k + extra_pitch_st))
     gain = prof["gain"] * k
     if abs(speed - 1.0) < 0.01 and abs(st) < 0.05:
         return seg.apply_gain(gain) if gain else seg
@@ -303,9 +303,9 @@ CARTOON_BASE_STYLE = (
 )
 
 ASPECT_RATIOS = {
-    "9:16": {"w": 720, "h": 1280, "up_w": 1440, "up_h": 2560, "prompt": "vertical 9:16 composition"},
-    "16:9": {"w": 1280, "h": 720, "up_w": 2560, "up_h": 1440, "prompt": "widescreen 16:9 horizontal composition"},
-    "1:1":  {"w": 1080, "h": 1080, "up_w": 2160, "up_h": 2160, "prompt": "square 1:1 composition"},
+    "9:16": {"w": 720, "h": 1280, "up_w": 900, "up_h": 1600, "prompt": "vertical 9:16 composition"},
+    "16:9": {"w": 1280, "h": 720, "up_w": 1600, "up_h": 900, "prompt": "widescreen 16:9 horizontal composition"},
+    "1:1":  {"w": 1080, "h": 1080, "up_w": 1350, "up_h": 1350, "prompt": "square 1:1 composition"},
 }
 
 CAPTION_STYLES = {
@@ -1123,7 +1123,7 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
     The still is upscaled 3x first so zoompan has sub-pixel headroom; this removes the shaky,
     pixel-stepping look of a low-res zoompan. Moves are picked per tone (see TONE_MOTION).
     """
-    fps = 24
+    fps = 18
     n = max(int(round(duration * fps)), fps)
     cfg = TONE_MOTION.get(tone_key, TONE_MOTION["solo"])
     move = cfg["order"][clip_index % len(cfg["order"])]
@@ -1160,7 +1160,7 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
     cmd = [
         "ffmpeg", "-y", "-i", img_path, "-vf", vf,
         "-t", f"{duration:.3f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-threads", "1", "-an", output_clip,
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1194,7 +1194,7 @@ def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade
         "ffmpeg", "-y", *in_args,
         "-filter_complex", ";".join(filters),
         "-map", "[vout]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-threads", "1", "-an", out_path,
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return counter
@@ -2067,6 +2067,7 @@ def process_storyboard_job(
     caption_style: str,
     soundtrack_cues: list | None = None,
     quotes_only_srt: bool = True,
+    enable_lipsync: bool = True,
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -2516,7 +2517,7 @@ def overlay_lipsync_on_clip(base_clip: str, overlay_mov: str, out_clip: str, asp
         "-i", overlay_mov,
         "-filter_complex", f"[0:v][1:v]overlay=W-w-24:H-h-{margin_bottom}:shortest=1[vout]",
         "-map", "[vout]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-threads", "1", "-an", out_clip,
     ]
     try:
@@ -2580,6 +2581,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             f'   - "text": Brief [visual action] followed by spoken {lang_name} dialogue wrapped in double quotes \"...\".\n'
             f'   - "caption": The spoken dialogue ONLY in casual Romanized/Hinglish English letters (no quotes, no action).\n'
             f'   - "duration_sec": Number (seconds for this scene, summing to ~{total_dur}).\n'
+            f'   - "character": Short character name speaking in this scene (e.g. "Rahul", "Inspector", "Priya", "Narrator").\n'
             f'   - "voice": One of {json.dumps(voices)} chosen to fit the character speaking in this scene.\n'
             f'   - "emotion": One of {json.dumps(EMOTIONS)}.\n'
             f'   - "intensity": Integer 1, 2, or 3.\n'
@@ -2622,6 +2624,9 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             JOBS[job_id]["total"] = len(raw_scenes)
             scenes = []
             script_lines = []
+            # Track distinct characters sharing the same base voice so every male character sounds unique
+            voice_char_pitch = {}
+            pitch_slots = [0.0, -2.4, 2.1, -3.6, 3.0]
 
             for idx, item in enumerate(raw_scenes):
                 JOBS[job_id]["current"] = idx + 1
@@ -2673,12 +2678,21 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 except Exception:
                     image_ok = False
 
+                char_name = str(item.get("character", "")).strip() or f"Char_{idx + 1}"
+                char_key = (sc_voice, char_name.lower())
+                if char_key not in voice_char_pitch:
+                    used_for_voice = sum(1 for (v, _) in voice_char_pitch if v == sc_voice)
+                    voice_char_pitch[char_key] = pitch_slots[used_for_voice % len(pitch_slots)]
+                sc_pitch = voice_char_pitch[char_key]
+
                 scenes.append({
                     "id": f"sc_{idx + 1}",
                     "text": txt,
                     "caption": cap,
                     "duration_sec": round(sc_dur, 1),
                     "voice": sc_voice,
+                    "character": char_name,
+                    "pitch_st": sc_pitch,
                     "emotion": sc_emo,
                     "intensity": sc_int,
                     "sfx_cue": sc_sfx,
