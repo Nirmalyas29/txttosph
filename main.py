@@ -39,6 +39,22 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "")
 
 
+
+
+MYTHOLOGY_KEYWORDS = (
+    "mythology", "mythological", "mahabharat", "ramayan", "krishna", "shiva", "mahadev",
+    "vishnu", "brahma", "hanuman", "durga", "kali", "ganesh", "arjun", "karna", "bhishma",
+    "bhagavad", "gita", "puran", "ved", "devotional", "bhakti", "dharma",
+    "महाभारत", "रामायण", "कृष्ण", "शिव", "महादेव", "विष्णु", "हनुमान", "दुर्गा", "पौराणिक", "धर्म", "अर्जुन", "कर्ण",
+)
+
+
+def is_mythology_context(idea: str, tone_key: str, visual_style: str) -> bool:
+    if tone_key == "devotional" or "mytholog" in (visual_style or "").lower():
+        return True
+    low = (idea or "").lower()
+    return any(kw in low for kw in MYTHOLOGY_KEYWORDS)
+
 def _authorized(x_passcode: str) -> bool:
     return hmac.compare_digest(x_passcode or "", TEAM_PASSCODE)
 
@@ -153,20 +169,29 @@ EMOTIONS = [
 
 EMOTION_PROSODY = {
     "neutral":   {"speed": 1.00, "pitch":  0.0, "gain":  0.0, "pause": 1.0},
-    "happy":     {"speed": 1.06, "pitch":  1.0, "gain":  1.0, "pause": 0.9},
-    "excited":   {"speed": 1.13, "pitch":  1.6, "gain":  2.5, "pause": 0.7},
-    "angry":     {"speed": 1.08, "pitch": -0.6, "gain":  3.5, "pause": 0.8},
-    "sad":       {"speed": 0.88, "pitch": -1.8, "gain": -3.0, "pause": 1.5},
-    "surprised": {"speed": 1.05, "pitch":  2.6, "gain":  1.5, "pause": 1.1},
-    "sarcastic": {"speed": 0.93, "pitch": -0.8, "gain":  0.0, "pause": 1.3},
-    "scared":    {"speed": 1.12, "pitch":  1.6, "gain": -1.0, "pause": 0.8},
-    "whisper":   {"speed": 0.94, "pitch":  0.0, "gain": -8.0, "pause": 1.2},
-    "laughing":  {"speed": 1.06, "pitch":  1.2, "gain":  1.0, "pause": 0.9},
-    "confused":  {"speed": 0.94, "pitch":  1.0, "gain": -1.0, "pause": 1.2},
-    "proud":     {"speed": 0.97, "pitch": -0.4, "gain":  1.5, "pause": 1.1},
+    "happy":     {"speed": 1.04, "pitch":  0.3, "gain":  0.8, "pause": 0.9},
+    "excited":   {"speed": 1.09, "pitch":  0.4, "gain":  2.0, "pause": 0.75},
+    "angry":     {"speed": 1.05, "pitch": -0.8, "gain":  3.0, "pause": 0.8},
+    "sad":       {"speed": 0.90, "pitch": -1.2, "gain": -2.5, "pause": 1.4},
+    "surprised": {"speed": 1.04, "pitch":  0.5, "gain":  1.2, "pause": 1.05},
+    "sarcastic": {"speed": 0.94, "pitch": -0.6, "gain":  0.0, "pause": 1.25},
+    "scared":    {"speed": 1.08, "pitch":  0.3, "gain": -1.0, "pause": 0.85},
+    "whisper":   {"speed": 0.94, "pitch": -0.2, "gain": -7.5, "pause": 1.2},
+    "laughing":  {"speed": 1.04, "pitch":  0.3, "gain":  0.8, "pause": 0.9},
+    "confused":  {"speed": 0.95, "pitch":  0.2, "gain": -0.8, "pause": 1.15},
+    "proud":     {"speed": 0.96, "pitch": -0.7, "gain":  1.5, "pause": 1.1},
 }
 
-SPEAKER_B_PITCH_ST = 3.0
+# Distinct adult character vocal profiles (never high-pitched baby/chipmunk!)
+CHARACTER_VOICE_PROFILES = [
+    {"pitch_st":  0.0, "eq": ""},                                                    # Standard clear adult
+    {"pitch_st": -1.6, "eq": ",bass=g=4:f=140,treble=g=-2:f=4000"},                  # Deep warm baritone
+    {"pitch_st": -0.7, "eq": ",equalizer=f=1800:width_type=o:width=1.5:g=3"},        # Crisp resonant narrator
+    {"pitch_st": -2.4, "eq": ",bass=g=6:f=120,treble=g=-3:f=3500"},                  # Heavy authoritative / elder
+    {"pitch_st":  0.4, "eq": ",highpass=f=130,equalizer=f=2400:width_type=o:width=1.5:g=2.5"},  # Lighter energetic adult
+]
+
+SPEAKER_B_PITCH_ST = -1.6
 DIALOGUE_BASE_PAUSE_MS = 450
 DIALOGUE_PREVIEW_LINES = 6
 
@@ -231,14 +256,21 @@ def pick_second_voice(target_lang: str, first_voice: str, requested: str = "") -
     return first_voice
 
 
-def apply_prosody(seg: AudioSegment, emotion: str, intensity: int = 2, extra_pitch_st: float = 0.0) -> AudioSegment:
-    """Shapes one spoken line (speed / pitch / loudness) to its emotion via FFmpeg."""
+def apply_prosody(
+    seg: AudioSegment,
+    emotion: str,
+    intensity: int = 2,
+    extra_pitch_st: float = 0.0,
+    eq_filter: str = "",
+) -> AudioSegment:
+    """Shapes one spoken line (speed / natural pitch / timbre EQ / loudness) without baby/chipmunk artifacts."""
     prof = EMOTION_PROSODY.get(emotion, EMOTION_PROSODY["neutral"])
-    k = {1: 0.6, 2: 1.0, 3: 1.4}.get(intensity, 1.0)
-    speed = max(0.8, min(1.25, 1.0 + (prof["speed"] - 1.0) * k))
-    st = max(-5.0, min(5.0, prof["pitch"] * k + extra_pitch_st))
+    k = {1: 0.6, 2: 1.0, 3: 1.3}.get(intensity, 1.0)
+    speed = max(0.85, min(1.20, 1.0 + (prof["speed"] - 1.0) * k))
+    # Never pitch above +0.8 semitones so adult voices never turn into baby/chipmunk voices
+    st = max(-3.2, min(0.8, prof["pitch"] * k + extra_pitch_st))
     gain = prof["gain"] * k
-    if abs(speed - 1.0) < 0.01 and abs(st) < 0.05:
+    if abs(speed - 1.0) < 0.01 and abs(st) < 0.05 and not eq_filter:
         return seg.apply_gain(gain) if gain else seg
     in_path = os.path.join(OUTPUT_DIR, f"pros_{uuid.uuid4().hex[:8]}_in.wav")
     out_path = os.path.join(OUTPUT_DIR, f"pros_{uuid.uuid4().hex[:8]}_out.wav")
@@ -246,13 +278,10 @@ def apply_prosody(seg: AudioSegment, emotion: str, intensity: int = 2, extra_pit
         sr = seg.frame_rate
         pitch_ratio = 2 ** (st / 12.0)
         tempo = max(0.5, min(2.0, speed / pitch_ratio))
+        af = f"asetrate={int(sr * pitch_ratio)},aresample={sr},atempo={tempo:.4f}{eq_filter}"
         seg.export(in_path, format="wav")
         subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", in_path, "-af",
-                f"asetrate={int(sr * pitch_ratio)},aresample={sr},atempo={tempo:.4f}",
-                "-ar", str(sr), "-ac", "1", out_path,
-            ],
+            ["ffmpeg", "-y", "-i", in_path, "-af", af, "-ar", str(sr), "-ac", "1", out_path],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
         )
         shaped = AudioSegment.from_wav(out_path)
@@ -1199,7 +1228,7 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
         f"scale={ar['up_w']}:{ar['up_h']}:force_original_aspect_ratio=increase:flags=lanczos,crop={ar['up_w']}:{ar['up_h']},"
         "unsharp=5:5:0.5:5:5:0.0,"
         f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={ar['w']}x{ar['h']}:fps={fps},"
-        "eq=saturation=1.12:contrast=1.04,format=yuv420p"
+        "eq=saturation=1.12:contrast=1.05,vignette=PI/6,setpts=PTS-STARTPTS,format=yuv420p"
     )
     cmd = [
         "ffmpeg", "-y", "-i", img_path, "-vf", vf,
@@ -1222,13 +1251,16 @@ def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade
     for p in inputs:
         in_args.extend(["-i", p])
     filters = []
+    # Normalize every clip to identical fps + timebase so xfade NEVER truncates at clip 1
+    for i in range(len(inputs)):
+        filters.append(f"[{i}:v]fps=18,settb=AVTB,setpts=PTS-STARTPTS[v{i}]")
     offset = durs[0]
-    prev = "0:v"
+    prev = "v0"
     for i in range(1, len(inputs)):
         trans = transitions[counter % len(transitions)]
         counter += 1
         filters.append(
-            f"[{prev}][{i}:v]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[xf{i}]"
+            f"[{prev}][v{i}]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[xf{i}]"
         )
         prev = f"xf{i}"
         if i < len(inputs) - 1:
@@ -1275,27 +1307,29 @@ def build_reel_video(
         durs = [max(d, 1.6) for d in durations]
         counter = 0
 
+        render_t0 = time.time()
+        if job_id in JOBS:
+            JOBS[job_id]["current"] = 0
+            JOBS[job_id]["total"] = total
+            JOBS[job_id]["eta_seconds"] = int(total * 8)
+
         for b_start in range(0, total, batch_size):
             idxs = list(range(b_start, min(b_start + batch_size, total)))
             clips = []
             for gi in idxs:
-                # every clip except the very last one carries a tail for the cross-fade
+                # Full-frame animated scene (no small bottom avatar overlay)
                 render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
                 clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
                 render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
-                if lipsync_meta and gi < len(lipsync_meta) and lipsync_meta[gi]:
-                    meta = lipsync_meta[gi]
-                    ov_mov = os.path.join(OUTPUT_DIR, f"{job_id}_ls_{gi}.mov")
-                    ls_clip = os.path.join(OUTPUT_DIR, f"{job_id}_kbls_{gi}.mp4")
-                    temp_files.extend([ov_mov, ls_clip])
-                    if render_lipsync_overlay_mov(
-                        meta["rms"], meta["emotion"], meta["voice"], ov_mov, fps=12
-                    ) and overlay_lipsync_on_clip(clip_path, ov_mov, ls_clip, aspect_ratio):
-                        if os.path.exists(clip_path):
-                            os.remove(clip_path)
-                        clip_path = ls_clip
                 clips.append(clip_path)
                 temp_files.append(clip_path)
+                if job_id in JOBS:
+                    done_count = gi + 1
+                    elapsed_r = time.time() - render_t0
+                    avg_per_scene = elapsed_r / max(done_count, 1)
+                    remaining = max(0, total - done_count)
+                    JOBS[job_id]["current"] = done_count
+                    JOBS[job_id]["eta_seconds"] = int(round(remaining * avg_per_scene + 6))
 
             batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
             counter = _xfade_chain(clips, [durs[i] for i in idxs], transitions, counter, fade, batch_out)
@@ -1317,7 +1351,6 @@ def build_reel_video(
             "-c:a", "aac",
             "-b:a", "192k",
             "-threads", "1",
-            "-shortest",
             "-movflags", "+faststart",
             stitched_no_sub,
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1619,7 +1652,7 @@ async def create_job(
     output_format: str = Form("audio"),
     visual_style: str = Form("2D Indian Cartoon"),
     reel_tone: str = Form("comedy"),
-    enable_sfx: bool = Form(True),
+    enable_sfx: bool = Form(False),
     burn_subtitles: bool = Form(True),
     aspect_ratio: str = Form("9:16"),
     caption_style: str = Form("yellow_pop"),
@@ -1946,8 +1979,11 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
         tone_key = req.reel_tone.lower().strip()
         if tone_key not in TONE_PRESETS:
             tone_key = "solo"
+        mytho = is_mythology_context(req.idea, tone_key, req.visual_style)
+        if mytho:
+            tone_key = "devotional"
         preset = TONE_PRESETS[tone_key]
-        use_sfx = req.enable_sfx and preset.get("default_sfx_allowed", True)
+        use_sfx = bool(req.enable_sfx) and (not mytho) and preset.get("default_sfx_allowed", True)
 
         raw_lines = [ln.strip() for ln in req.script_text.strip().splitlines() if ln.strip()]
         stripped_lines, detected_speakers = detect_speaker_labels(raw_lines)
@@ -2156,9 +2192,10 @@ def process_storyboard_job(
                 sc_emo = str(sc.get("emotion") or "").strip().lower()
                 sc_int = int(sc.get("intensity") or 2)
                 sc_pitch = float(sc.get("pitch_st") or 0.0)
+                sc_eq = str(sc.get("eq_filter") or "")
                 if not sc_emo:
                     sc_emo, sc_int = heuristic_emotion(spoken_clean)
-                seg = level_voice(apply_prosody(seg, sc_emo, sc_int, extra_pitch_st=sc_pitch))
+                seg = level_voice(apply_prosody(seg, sc_emo, sc_int, extra_pitch_st=sc_pitch, eq_filter=sc_eq))
 
                 seg_ms = len(seg)
                 chunk_start_ms = intro_ms + len(full_narration)
@@ -2329,7 +2366,7 @@ async def render_storyboard(
     bgm_db: int = Form(-24),
     output_format: str = Form("video"),
     reel_tone: str = Form("comedy"),
-    enable_sfx: bool = Form(True),
+    enable_sfx: bool = Form(False),
     burn_subtitles: bool = Form(True),
     aspect_ratio: str = Form("9:16"),
     caption_style: str = Form("yellow_pop"),
@@ -2372,6 +2409,8 @@ async def render_storyboard(
         "status": "queued",
         "current": 0,
         "total": len(scenes),
+        "started_at": time.time(),
+        "eta_seconds": len(scenes) * 14,
         "has_srt": False,
         "has_audio": False,
         "has_voice": False,
@@ -2576,10 +2615,10 @@ class AutoDraftScenesRequest(BaseModel):
     num_scenes: int = 5
     duration_sec: int = 45
     target_lang: str = "hi"
-    reel_tone: str = "comedy"
+    reel_tone: str = "solo"
     visual_style: str = "2D Indian Cartoon"
     aspect_ratio: str = "9:16"
-    enable_sfx: bool = True
+    enable_sfx: bool = False
 
 
 def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesRequest):
@@ -2618,7 +2657,13 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             f"- Allowed emotions: {json.dumps(EMOTIONS)}\n"
             f"- Allowed SFX cues: {json.dumps(['none'] + sfx_list)}\n"
             f"- Visual style: {req.visual_style}, 2D Indian cartoon animatic\n\n"
-            f"CRITICAL RULES:\n"
+            f"LANGUAGE & TONE REQUIREMENT:\n"
+            + (
+                f"- THIS IS A MYTHOLOGICAL / DEVOTIONAL STORY. You MUST write in pure, majestic, traditional Indian Shuddh Hindi (शुद्ध संस्कृतनिष्ठ हिन्दी) with respectful classical vocabulary (e.g., हे पार्थ, धर्म, अद्भुत, प्रण, संहार, प्रणाम). STRICTLY NO comedy, NO slang, NO Hinglish, NO casual words like भाई, यार, ब्रो, टेंशन.\n\n"
+                if mytho
+                else f"- Match the requested tone ({preset['voice_tone']}) faithfully.\n\n"
+            )
+            + f"CRITICAL RULES:\n"
             f"1. NEVER write a joke, roast, or meta-commentary about the user's instructions. Write the ACTUAL story they asked for.\n"
             f"2. Return ONLY a valid JSON array of EXACTLY {num_scenes} objects, with NO markdown fences and NO extra text.\n"
             f"3. Each object MUST have these exact keys:\n"
@@ -2669,8 +2714,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             scenes = []
             script_lines = []
             # Track distinct characters sharing the same base voice so every male character sounds unique
-            voice_char_pitch = {}
-            pitch_slots = [0.0, -2.4, 2.1, -3.6, 3.0]
+            voice_char_profile = {}
 
             for idx, item in enumerate(raw_scenes):
                 JOBS[job_id]["current"] = idx + 1
@@ -2724,10 +2768,10 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
 
                 char_name = str(item.get("character", "")).strip() or f"Char_{idx + 1}"
                 char_key = (sc_voice, char_name.lower())
-                if char_key not in voice_char_pitch:
-                    used_for_voice = sum(1 for (v, _) in voice_char_pitch if v == sc_voice)
-                    voice_char_pitch[char_key] = pitch_slots[used_for_voice % len(pitch_slots)]
-                sc_pitch = voice_char_pitch[char_key]
+                if char_key not in voice_char_profile:
+                    used_for_voice = sum(1 for (v, _) in voice_char_profile if v == sc_voice)
+                    voice_char_profile[char_key] = CHARACTER_VOICE_PROFILES[used_for_voice % len(CHARACTER_VOICE_PROFILES)]
+                prof_v = voice_char_profile[char_key]
 
                 scenes.append({
                     "id": f"sc_{idx + 1}",
@@ -2736,7 +2780,8 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                     "duration_sec": round(sc_dur, 1),
                     "voice": sc_voice,
                     "character": char_name,
-                    "pitch_st": sc_pitch,
+                    "pitch_st": prof_v["pitch_st"],
+                    "eq_filter": prof_v["eq"],
                     "emotion": sc_emo,
                     "intensity": sc_int,
                     "sfx_cue": sc_sfx,
