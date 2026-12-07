@@ -94,11 +94,22 @@ def _get_cf_credentials() -> tuple[str, str]:
     return acc, tok
 
 
+def _get_hf_token() -> str:
+    return _clean_env(
+        "HF_TOKEN",
+        "HUGGINGFACE_TOKEN",
+        "HUGGINGFACE_API_KEY",
+        "HUGGINGFACE_API_TOKEN",
+        "HUGGINGFACEHUB_API_TOKEN",
+    )
+
+
 BODHAN_API_KEY = _clean_env("BODHAN_API_KEY")
 BODHAN_TRANSLATE_KEY = _clean_env("BODHAN_TRANSLATE_KEY")
 TEAM_PASSCODE = _clean_env("TEAM_PASSCODE", default="myteam123")
 GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
 POLLINATIONS_API_KEY = _clean_env("POLLINATIONS_API_KEY")
+HF_TOKEN = _get_hf_token()
 CF_ACCOUNT_ID, CF_API_TOKEN = _get_cf_credentials()
 
 
@@ -566,8 +577,12 @@ def health_check():
     cf_acc, cf_tok = _get_cf_credentials()
     cf_ready = bool(cf_acc and cf_tok)
     gemini_ready = bool(GEMINI_API_KEY)
+    hf_ready = bool(_get_hf_token())
     poll_ready = bool(POLLINATIONS_API_KEY)
-    primary = "cloudflare" if cf_ready else ("gemini" if gemini_ready else ("pollinations" if poll_ready else "unconfigured"))
+    primary = (
+        "cloudflare" if cf_ready
+        else ("gemini" if gemini_ready else ("huggingface" if hf_ready else ("pollinations" if poll_ready else "unconfigured")))
+    )
     return {
         "status": "ok",
         "service": "Indic Book-to-AudioStory & Animated Reel Backend",
@@ -575,21 +590,24 @@ def health_check():
         "cf_account_set": bool(cf_acc),
         "cf_token_set": bool(cf_tok),
         "gemini_key_set": gemini_ready,
+        "hf_key_set": hf_ready,
         "pollinations_key_set": poll_ready,
     }
 
 
 @app.get("/api/test-image")
 def test_image_provider():
-    """Diagnostic endpoint verifying Cloudflare (primary), Gemini (secondary), and Pollinations (tertiary)."""
+    """Diagnostic endpoint verifying Cloudflare, Gemini, Hugging Face, and Pollinations image generation."""
     cf_acc, cf_tok = _get_cf_credentials()
-    if not (cf_acc and cf_tok) and not GEMINI_API_KEY and not POLLINATIONS_API_KEY:
+    hf_tok = _get_hf_token()
+    if not (cf_acc and cf_tok) and not GEMINI_API_KEY and not hf_tok and not POLLINATIONS_API_KEY:
         return {
             "ok": False,
-            "error": "No image provider keys configured (need CF_ACCOUNT_ID+CF_API_TOKEN, GEMINI_API_KEY, or POLLINATIONS_API_KEY)",
+            "error": "No image provider keys configured (need CF_ACCOUNT_ID+CF_API_TOKEN, GEMINI_API_KEY, HF_TOKEN, or POLLINATIONS_API_KEY)",
             "cf_account_set": bool(cf_acc),
             "cf_token_set": bool(cf_tok),
             "gemini_key_set": bool(GEMINI_API_KEY),
+            "hf_key_set": bool(hf_tok),
             "pollinations_key_set": bool(POLLINATIONS_API_KEY),
         }
     test_path = os.path.join(OUTPUT_DIR, f"test_img_{uuid.uuid4().hex[:6]}.jpg")
@@ -605,6 +623,7 @@ def test_image_provider():
             "bytes": size,
             "cf_ready": bool(cf_acc and cf_tok),
             "gemini_ready": bool(GEMINI_API_KEY),
+            "hf_ready": bool(hf_tok),
             "pollinations_ready": bool(POLLINATIONS_API_KEY),
         }
     except Exception as e:
@@ -613,6 +632,7 @@ def test_image_provider():
             "error": str(e),
             "cf_ready": bool(cf_acc and cf_tok),
             "gemini_ready": bool(GEMINI_API_KEY),
+            "hf_ready": bool(hf_tok),
             "pollinations_ready": bool(POLLINATIONS_API_KEY),
         }
 
@@ -681,7 +701,7 @@ def generate_script(req: ScriptGenerateRequest, x_passcode: str = Header(default
     with httpx.Client(timeout=35.0) as client:
         for model in GEMINI_MODELS:
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
                 res = client.post(url, headers=headers, json=payload)
                 if res.status_code == 200:
                     data = res.json()
@@ -831,7 +851,7 @@ def translate_with_gemini(client: httpx.Client, text_chunk: str, target_lang: st
 
     for model in models:
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
             res = client.post(url, headers=headers, json=payload, timeout=30.0)
             if res.status_code == 200:
                 data = res.json()
@@ -1037,7 +1057,7 @@ def analyze_chunk_for_reel(
 
     for model in models:
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
             res = client.post(url, headers=headers, json=payload, timeout=30.0)
             if res.status_code == 200:
                 data = res.json()
@@ -1278,8 +1298,8 @@ _CF_MIN_INTERVAL = 1.0
 
 CF_IMAGE_MODELS = (
     "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/black-forest-labs/flux-2-klein-4b",
     "@cf/bytedance/stable-diffusion-xl-lightning",
-    "@cf/stabilityai/stable-diffusion-xl-base-1.0",
 )
 
 
@@ -1435,7 +1455,7 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
     backoff = [2.0, 5.0, 10.0]
 
     for model_slug in GEMINI_IMAGE_MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_slug}:generateContent"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_slug}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
         active_prompt = clean_prompt
         for attempt in range(3):
             elapsed = time.time() - _GEMINI_IMG_LAST_CALL
@@ -1543,16 +1563,71 @@ def generate_pollinations_api_image(client: httpx.Client, prompt: str, output_pa
     raise last_err or RuntimeError("Pollinations image generation failed")
 
 
+HF_IMAGE_MODELS = (
+    "black-forest-labs/FLUX.1-schnell",
+    "stabilityai/stable-diffusion-xl-base-1.0",
+)
+
+
+def generate_huggingface_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Generates a 2D cartoon frame via Hugging Face Inference Router using HF_TOKEN."""
+    hf_tok = _get_hf_token()
+    if not hf_tok:
+        raise RuntimeError("Missing HF_TOKEN on Render Environment")
+
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)
+    headers = {
+        "Authorization": f"Bearer {hf_tok}",
+        "Content-Type": "application/json",
+    }
+    last_err = None
+
+    for model_id in HF_IMAGE_MODELS:
+        endpoints = [
+            f"https://router.huggingface.co/hf-inference/models/{model_id}",
+            f"https://api-inference.huggingface.co/models/{model_id}",
+        ]
+        for url in endpoints:
+            for attempt in range(2):
+                try:
+                    res = client.post(
+                        url,
+                        headers=headers,
+                        json={
+                            "inputs": clean_prompt,
+                            "parameters": {"width": ar["w"], "height": ar["h"]},
+                        },
+                        timeout=90.0,
+                    )
+                    if res.status_code in (429, 503):
+                        time.sleep(3.5)
+                        continue
+                    if res.status_code >= 400:
+                        last_err = RuntimeError(f"HF ({model_id}) HTTP {res.status_code}: {res.text[:180]}")
+                        break
+                    if _write_verified_image(res.content, output_path, aspect_ratio):
+                        print(f"[HF_IMAGE] Saved verified image {output_path} via {model_id} ({os.path.getsize(output_path)} bytes)")
+                        return True
+                    last_err = RuntimeError(f"HF ({model_id}) returned non-image or small response ({len(res.content)} bytes)")
+                except Exception as e:
+                    last_err = e
+                    break
+
+    raise last_err or RuntimeError("Hugging Face image generation failed")
+
+
 def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> str:
     """
-    3-tier waterfall image generator using all configured API keys:
+    Waterfall image generator across configured providers:
     1. Cloudflare Workers AI (`CF_ACCOUNT_ID` + `CF_API_TOKEN`)
     2. Google Gemini (`GEMINI_API_KEY`)
-    3. Pollinations.ai (`POLLINATIONS_API_KEY`)
-    Returns the provider name that succeeded and guarantees a verified raster image on disk.
+    3. Hugging Face Inference (`HF_TOKEN`)
+    4. Pollinations.ai (`POLLINATIONS_API_KEY`)
     """
     errors = []
     cf_acc, cf_tok = _get_cf_credentials()
+    hf_tok = _get_hf_token()
 
     # Tier 1: Cloudflare Workers AI
     if cf_acc and cf_tok:
@@ -1574,7 +1649,17 @@ def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, as
             errors.append(f"Gemini: {e}")
             print(f"[IMAGE_WATERFALL] Gemini failed for {os.path.basename(output_path)}: {e}")
 
-    # Tier 3: Pollinations.ai (with POLLINATIONS_API_KEY)
+    # Tier 3: Hugging Face Inference
+    if hf_tok:
+        try:
+            if generate_huggingface_image(client, prompt, output_path, aspect_ratio):
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return "huggingface"
+        except Exception as e:
+            errors.append(f"HuggingFace: {e}")
+            print(f"[IMAGE_WATERFALL] Hugging Face failed for {os.path.basename(output_path)}: {e}")
+
+    # Tier 4: Pollinations.ai
     if POLLINATIONS_API_KEY:
         try:
             if generate_pollinations_api_image(client, prompt, output_path, aspect_ratio):
@@ -1586,7 +1671,7 @@ def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, as
 
     if errors:
         raise RuntimeError("All image providers failed -> " + " | ".join(errors))
-    raise RuntimeError("No image provider keys configured on Render (set CF_ACCOUNT_ID+CF_API_TOKEN, GEMINI_API_KEY, or POLLINATIONS_API_KEY)")
+    raise RuntimeError("No image provider keys configured on Render")
 
 
 # Backward-compatible alias used across all draft/storyboard/reel endpoints
@@ -3187,7 +3272,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
         with httpx.Client(timeout=60.0) as client:
             for model in GEMINI_MODELS:
                 try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
                     res = client.post(url, headers=headers, json=payload)
                     if res.status_code == 200:
                         data = res.json()
