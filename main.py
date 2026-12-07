@@ -566,45 +566,54 @@ def health_check():
     cf_acc, cf_tok = _get_cf_credentials()
     cf_ready = bool(cf_acc and cf_tok)
     gemini_ready = bool(GEMINI_API_KEY)
+    poll_ready = bool(POLLINATIONS_API_KEY)
+    primary = "cloudflare" if cf_ready else ("gemini" if gemini_ready else ("pollinations" if poll_ready else "unconfigured"))
     return {
         "status": "ok",
         "service": "Indic Book-to-AudioStory & Animated Reel Backend",
-        "image_provider": "gemini" if gemini_ready else ("cloudflare" if cf_ready else "unconfigured"),
-        "gemini_key_set": gemini_ready,
+        "image_provider": primary,
         "cf_account_set": bool(cf_acc),
         "cf_token_set": bool(cf_tok),
+        "gemini_key_set": gemini_ready,
+        "pollinations_key_set": poll_ready,
     }
 
 
 @app.get("/api/test-image")
 def test_image_provider():
-    """Quick diagnostic endpoint to verify Gemini (primary) and Cloudflare (backup) image generation."""
+    """Diagnostic endpoint verifying Cloudflare (primary), Gemini (secondary), and Pollinations (tertiary)."""
     cf_acc, cf_tok = _get_cf_credentials()
-    if not GEMINI_API_KEY and not (cf_acc and cf_tok):
+    if not (cf_acc and cf_tok) and not GEMINI_API_KEY and not POLLINATIONS_API_KEY:
         return {
             "ok": False,
-            "error": "Missing GEMINI_API_KEY on Render Environment",
-            "gemini_key_set": bool(GEMINI_API_KEY),
+            "error": "No image provider keys configured (need CF_ACCOUNT_ID+CF_API_TOKEN, GEMINI_API_KEY, or POLLINATIONS_API_KEY)",
             "cf_account_set": bool(cf_acc),
             "cf_token_set": bool(cf_tok),
+            "gemini_key_set": bool(GEMINI_API_KEY),
+            "pollinations_key_set": bool(POLLINATIONS_API_KEY),
         }
     test_path = os.path.join(OUTPUT_DIR, f"test_img_{uuid.uuid4().hex[:6]}.jpg")
     try:
         with httpx.Client(timeout=60.0) as client:
-            generate_scene_image(client, "Cute 2D Indian cartoon sunrise over temple", test_path, "1:1")
+            used_provider = generate_scene_image(client, "Cute 2D Indian cartoon sunrise over temple", test_path, "1:1")
         size = os.path.getsize(test_path) if os.path.exists(test_path) else 0
         if os.path.exists(test_path):
             os.remove(test_path)
         return {
             "ok": size > 2000,
-            "provider": "gemini" if GEMINI_API_KEY else "cloudflare",
+            "provider": used_provider,
             "bytes": size,
+            "cf_ready": bool(cf_acc and cf_tok),
+            "gemini_ready": bool(GEMINI_API_KEY),
+            "pollinations_ready": bool(POLLINATIONS_API_KEY),
         }
     except Exception as e:
         return {
             "ok": False,
-            "provider": "gemini" if GEMINI_API_KEY else "cloudflare",
             "error": str(e),
+            "cf_ready": bool(cf_acc and cf_tok),
+            "gemini_ready": bool(GEMINI_API_KEY),
+            "pollinations_ready": bool(POLLINATIONS_API_KEY),
         }
 
 
@@ -1287,7 +1296,7 @@ def _sanitize_image_prompt(prompt: str, aspect_ratio: str = "9:16") -> str:
 
 
 def _write_verified_image(img_bytes: bytes, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Validates decoded image bytes with Pillow and writes a clean raster image for animation."""
+    """Validates decoded image bytes with Pillow and writes a clean raster JPEG for full-frame animation."""
     if not img_bytes or len(img_bytes) < 500:
         return False
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
@@ -1303,7 +1312,6 @@ def _write_verified_image(img_bytes: bytes, output_path: str, aspect_ratio: str 
         rgb.save(output_path, format="JPEG", quality=92)
         return os.path.exists(output_path) and os.path.getsize(output_path) > 2000
     except Exception:
-        # Fallback if image bytes are already valid JPEG/PNG even without Pillow decode
         if img_bytes[:2] in (b"\xff\xd8", b"\x89P") and len(img_bytes) > 2000:
             with open(output_path, "wb") as f:
                 f.write(img_bytes)
@@ -1311,11 +1319,102 @@ def _write_verified_image(img_bytes: bytes, output_path: str, aspect_ratio: str 
         return False
 
 
+def _extract_cf_image_bytes(res: httpx.Response, model_slug: str) -> bytes:
+    """Extracts raw image bytes whether Cloudflare returns binary image/* or JSON base64."""
+    ctype = (res.headers.get("content-type") or "").lower()
+    if "image/" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P", b"RI"):
+        return res.content
+    data = res.json()
+    res_obj = data.get("result")
+    b64_img = ""
+    if isinstance(res_obj, dict):
+        b64_img = res_obj.get("image") or res_obj.get("b64_json") or ""
+    elif isinstance(res_obj, str):
+        b64_img = res_obj
+    if b64_img:
+        if "," in b64_img and b64_img.startswith("data:"):
+            b64_img = b64_img.split(",", 1)[1]
+        return base64.b64decode(b64_img)
+    raise RuntimeError(
+        f"Cloudflare ({model_slug}) returned no image (keys={list(data.keys())}, errors={str(data.get('errors', ''))[:160]})"
+    )
+
+
+def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Tier 1 (Primary): Generates a 2D cartoon frame via Cloudflare Workers AI."""
+    global _CF_LAST_CALL
+    cf_acc, cf_tok = _get_cf_credentials()
+    if not (cf_acc and cf_tok):
+        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN")
+
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)
+    safe_fallback_prompt = _sanitize_image_prompt(
+        "Expressive 2D Indian cartoon characters in a vivid dramatic story scene, clean colorful background",
+        aspect_ratio,
+    )
+    headers = {
+        "Authorization": f"Bearer {cf_tok}",
+        "Content-Type": "application/json",
+    }
+    last_err = None
+    backoff = [2.0, 5.0, 10.0]
+
+    for model_slug in CF_IMAGE_MODELS:
+        url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/{model_slug}"
+        active_prompt = clean_prompt
+        for attempt in range(3):
+            elapsed = time.time() - _CF_LAST_CALL
+            if elapsed < _CF_MIN_INTERVAL:
+                time.sleep(_CF_MIN_INTERVAL - elapsed)
+
+            payload = (
+                {"prompt": active_prompt, "num_steps": 4}
+                if "flux-1-schnell" in model_slug
+                else {"prompt": active_prompt, "num_steps": 8 if "lightning" in model_slug else 20, "width": ar["w"], "height": ar["h"]}
+            )
+            try:
+                _CF_LAST_CALL = time.time()
+                res = client.post(url, headers=headers, json=payload, timeout=90.0)
+                if res.status_code in (429, 500, 502, 503, 504):
+                    last_err = RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
+                    if attempt < 2:
+                        time.sleep(backoff[min(attempt, len(backoff) - 1)])
+                        continue
+                    break
+
+                if res.status_code >= 400:
+                    try:
+                        err_json = res.json()
+                        err_detail = str(err_json.get("errors") or err_json)
+                    except Exception:
+                        err_detail = res.text[:240]
+                    last_err = RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {err_detail}")
+                    if res.status_code == 400 and active_prompt != safe_fallback_prompt:
+                        active_prompt = safe_fallback_prompt
+                        continue
+                    break
+
+                img_bytes = _extract_cf_image_bytes(res, model_slug)
+                if _write_verified_image(img_bytes, output_path, aspect_ratio):
+                    print(f"[CF_IMAGE] Saved verified image {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
+                    return True
+                last_err = RuntimeError(f"Cloudflare ({model_slug}) returned invalid/small image ({len(img_bytes)} bytes)")
+            except Exception as e:
+                last_err = e
+                print(f"[CF_IMAGE] {model_slug} attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                continue
+
+    raise last_err or RuntimeError("Cloudflare image generation failed")
+
+
 def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Primary 2D cartoon frame generator via Google Gemini API (GEMINI_API_KEY) for full-frame animation."""
+    """Tier 2 (Secondary): Generates a 2D cartoon frame via Google Gemini API (GEMINI_API_KEY)."""
     global _GEMINI_IMG_LAST_CALL
     if not GEMINI_API_KEY:
-        raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
+        raise RuntimeError("Missing GEMINI_API_KEY")
 
     valid_ar = aspect_ratio if aspect_ratio in ("1:1", "9:16", "16:9", "3:4", "4:3") else "9:16"
     clean_prompt = _sanitize_image_prompt(prompt, valid_ar)
@@ -1328,16 +1427,9 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
         "Content-Type": "application/json",
     }
     payload_variants = [
-        {
-            "responseModalities": ["IMAGE"],
-            "imageConfig": {"aspectRatio": valid_ar},
-        },
-        {
-            "responseModalities": ["IMAGE"],
-        },
-        {
-            "responseModalities": ["TEXT", "IMAGE"],
-        },
+        {"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": valid_ar}},
+        {"responseModalities": ["IMAGE"]},
+        {"responseModalities": ["TEXT", "IMAGE"]},
     ]
     last_err = None
     backoff = [2.0, 5.0, 10.0]
@@ -1412,98 +1504,92 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
                     time.sleep(1.5 * (attempt + 1))
                 continue
 
-    raise last_err or RuntimeError("Gemini image generation failed with empty output")
+    raise last_err or RuntimeError("Gemini image generation failed")
 
 
-def _extract_cf_image_bytes(res: httpx.Response, model_slug: str) -> bytes:
-    """Extracts raw image bytes whether Cloudflare returns binary image/* or JSON base64."""
-    ctype = (res.headers.get("content-type") or "").lower()
-    if "image/" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P", b"RI"):
-        return res.content
-    data = res.json()
-    res_obj = data.get("result")
-    b64_img = ""
-    if isinstance(res_obj, dict):
-        b64_img = res_obj.get("image") or res_obj.get("b64_json") or ""
-    elif isinstance(res_obj, str):
-        b64_img = res_obj
-    if b64_img:
-        if "," in b64_img and b64_img.startswith("data:"):
-            b64_img = b64_img.split(",", 1)[1]
-        return base64.b64decode(b64_img)
-    raise RuntimeError(
-        f"Cloudflare ({model_slug}) returned no image (keys={list(data.keys())}, errors={str(data.get('errors', ''))[:160]})"
-    )
-
-
-def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Optional backup 2D cartoon frame generator via Cloudflare Workers AI."""
-    global _CF_LAST_CALL
-    cf_acc, cf_tok = _get_cf_credentials()
-    if not (cf_acc and cf_tok):
-        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN")
+def generate_pollinations_api_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Tier 3 (Tertiary): Generates a 2D cartoon frame via Pollinations.ai using POLLINATIONS_API_KEY."""
+    if not POLLINATIONS_API_KEY:
+        raise RuntimeError("Missing POLLINATIONS_API_KEY")
 
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)
-    headers = {
-        "Authorization": f"Bearer {cf_tok}",
-        "Content-Type": "application/json",
-    }
+    clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)[:450]
+    encoded = urllib.parse.quote(clean_prompt, safe="")
+    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
     last_err = None
-    for model_slug in CF_IMAGE_MODELS:
-        url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/{model_slug}"
-        payload = (
-            {"prompt": clean_prompt, "num_steps": 4}
-            if "flux-1-schnell" in model_slug
-            else {"prompt": clean_prompt, "num_steps": 8, "width": ar["w"], "height": ar["h"]}
+
+    for model_param in ("model=flux&", "model=zimage&", ""):
+        seed = random.randint(1000, 999999)
+        url = (
+            f"https://gen.pollinations.ai/image/{encoded}"
+            f"?{model_param}width={ar['w']}&height={ar['h']}&nologo=true&seed={seed}"
         )
         try:
-            elapsed = time.time() - _CF_LAST_CALL
-            if elapsed < _CF_MIN_INTERVAL:
-                time.sleep(_CF_MIN_INTERVAL - elapsed)
-            _CF_LAST_CALL = time.time()
-            res = client.post(url, headers=headers, json=payload, timeout=90.0)
-            res.raise_for_status()
-            img_bytes = _extract_cf_image_bytes(res, model_slug)
-            if _write_verified_image(img_bytes, output_path, aspect_ratio):
-                print(f"[CF_IMAGE] Saved verified image {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
+            res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
+            if res.status_code == 429:
+                time.sleep(3.5)
+                res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
+            if res.status_code >= 400:
+                last_err = RuntimeError(f"Pollinations HTTP {res.status_code}: {res.text[:200]}")
+                continue
+            if _write_verified_image(res.content, output_path, aspect_ratio):
+                print(f"[POLLINATIONS_IMAGE] Saved verified image {output_path} ({os.path.getsize(output_path)} bytes)")
                 return True
+            last_err = RuntimeError(f"Pollinations returned non-image response ({len(res.content)} bytes)")
         except Exception as e:
             last_err = e
             continue
-    raise last_err or RuntimeError("Cloudflare backup image generation failed")
+
+    raise last_err or RuntimeError("Pollinations image generation failed")
 
 
-def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
-    """Primary scene image generator powered by GEMINI_API_KEY (with optional Cloudflare fallback if configured)."""
-    gemini_err = None
-    if GEMINI_API_KEY:
-        try:
-            if generate_gemini_image(client, prompt, output_path, aspect_ratio):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return
-                raise RuntimeError(f"Gemini succeeded but file missing or empty: {output_path}")
-        except Exception as e:
-            gemini_err = e
-            print(f"[IMAGE_GEN] Gemini image failed for {os.path.basename(output_path)}: {e}")
-
+def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> str:
+    """
+    3-tier waterfall image generator using all configured API keys:
+    1. Cloudflare Workers AI (`CF_ACCOUNT_ID` + `CF_API_TOKEN`)
+    2. Google Gemini (`GEMINI_API_KEY`)
+    3. Pollinations.ai (`POLLINATIONS_API_KEY`)
+    Returns the provider name that succeeded and guarantees a verified raster image on disk.
+    """
+    errors = []
     cf_acc, cf_tok = _get_cf_credentials()
+
+    # Tier 1: Cloudflare Workers AI
     if cf_acc and cf_tok:
         try:
             if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
                 if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return
-        except Exception as cf_e:
-            if gemini_err:
-                raise RuntimeError(f"Gemini image failed ({gemini_err}); Cloudflare backup failed ({cf_e})")
-            raise cf_e
+                    return "cloudflare"
+        except Exception as e:
+            errors.append(f"Cloudflare: {e}")
+            print(f"[IMAGE_WATERFALL] Cloudflare failed for {os.path.basename(output_path)}: {e}")
 
-    if gemini_err:
-        raise gemini_err
-    raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
+    # Tier 2: Google Gemini Image API
+    if GEMINI_API_KEY:
+        try:
+            if generate_gemini_image(client, prompt, output_path, aspect_ratio):
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return "gemini"
+        except Exception as e:
+            errors.append(f"Gemini: {e}")
+            print(f"[IMAGE_WATERFALL] Gemini failed for {os.path.basename(output_path)}: {e}")
+
+    # Tier 3: Pollinations.ai (with POLLINATIONS_API_KEY)
+    if POLLINATIONS_API_KEY:
+        try:
+            if generate_pollinations_api_image(client, prompt, output_path, aspect_ratio):
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return "pollinations"
+        except Exception as e:
+            errors.append(f"Pollinations: {e}")
+            print(f"[IMAGE_WATERFALL] Pollinations failed for {os.path.basename(output_path)}: {e}")
+
+    if errors:
+        raise RuntimeError("All image providers failed -> " + " | ".join(errors))
+    raise RuntimeError("No image provider keys configured on Render (set CF_ACCOUNT_ID+CF_API_TOKEN, GEMINI_API_KEY, or POLLINATIONS_API_KEY)")
 
 
-# Backward-compatible alias so every draft/storyboard/reel route uses Gemini primary image generation
+# Backward-compatible alias used across all draft/storyboard/reel endpoints
 generate_pollinations_image = generate_scene_image
 
 
