@@ -106,7 +106,7 @@ def _get_hf_token() -> str:
 
 BODHAN_API_KEY = _clean_env("BODHAN_API_KEY")
 BODHAN_TRANSLATE_KEY = _clean_env("BODHAN_TRANSLATE_KEY")
-TEAM_PASSCODE = _clean_env("TEAM_PASSCODE", default="myteam123")
+TEAM_PASSCODE = _clean_env("TEAM_PASSCODE")
 GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
 POLLINATIONS_API_KEY = _clean_env("POLLINATIONS_API_KEY")
 HF_TOKEN = _get_hf_token()
@@ -130,7 +130,8 @@ def is_mythology_context(idea: str, tone_key: str, visual_style: str) -> bool:
     return any(kw in low for kw in MYTHOLOGY_KEYWORDS)
 
 def _authorized(x_passcode: str) -> bool:
-    return hmac.compare_digest(x_passcode or "", TEAM_PASSCODE)
+    # Fail closed when the operator has not configured a shared secret.
+    return bool(TEAM_PASSCODE) and hmac.compare_digest(x_passcode or "", TEAM_PASSCODE)
 
 JOBS = {}  # In-memory job tracker (swap with Upstash Redis when scaling)
 MAX_RETAINED_JOBS = 10
@@ -586,6 +587,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "Indic Book-to-AudioStory & Animated Reel Backend",
+        "passcode_configured": bool(TEAM_PASSCODE),
         "image_provider": primary,
         "cf_account_set": bool(cf_acc),
         "cf_token_set": bool(cf_tok),
@@ -2239,7 +2241,9 @@ async def create_job(
     _prune_old_jobs()
     job_id = str(uuid.uuid4())[:8]
     if book is not None and book.filename:
-        book_name = book.filename
+        book_name = os.path.basename(book.filename.replace("\\", "/"))
+        if not book_name:
+            raise HTTPException(status_code=400, detail="Uploaded book must have a filename")
         book_path = os.path.join(OUTPUT_DIR, f"{job_id}_{book_name}")
         with open(book_path, "wb") as f:
             shutil.copyfileobj(book.file, f)
@@ -2252,7 +2256,8 @@ async def create_job(
     bgm_path = None
     bgm_is_temp = False
     if bgm is not None and bgm.filename:
-        bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
+        bgm_name = os.path.basename(bgm.filename.replace("\\", "/"))
+        bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm_name}")
         with open(bgm_path, "wb") as f:
             shutil.copyfileobj(bgm.file, f)
         bgm_is_temp = True
@@ -2972,7 +2977,8 @@ async def render_storyboard(
     bgm_path = None
     bgm_is_temp = False
     if bgm is not None and bgm.filename:
-        bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm.filename}")
+        bgm_name = os.path.basename(bgm.filename.replace("\\", "/"))
+        bgm_path = os.path.join(OUTPUT_DIR, f"{job_id}_{bgm_name}")
         with open(bgm_path, "wb") as f:
             shutil.copyfileobj(bgm.file, f)
         bgm_is_temp = True
