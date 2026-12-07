@@ -1193,101 +1193,109 @@ _CF_LAST_CALL = 0.0
 _CF_MIN_INTERVAL = 1.2
 
 
+CF_IMAGE_MODELS = (
+    "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+)
+
+
 def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Generates a 2D cartoon frame via Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)."""
+    """Generates a 2D cartoon frame exclusively via Cloudflare Workers AI."""
     global _CF_LAST_CALL
     if not (CF_ACCOUNT_ID and CF_API_TOKEN):
         raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN")
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:1800]
-    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     headers = {
         "Authorization": f"Bearer {CF_API_TOKEN}",
         "Content-Type": "application/json",
     }
-    payload = {"prompt": clean_prompt, "steps": 4}
     last_err = None
     backoff = [4.0, 9.0, 16.0]
-    for attempt in range(4):
-        elapsed = time.time() - _CF_LAST_CALL
-        if elapsed < _CF_MIN_INTERVAL:
-            time.sleep(_CF_MIN_INTERVAL - elapsed)
-        try:
-            _CF_LAST_CALL = time.time()
-            res = client.post(url, headers=headers, json=payload, timeout=90.0)
-            if res.status_code in (429, 500, 502, 503, 504):
-                last_err = RuntimeError(f"Cloudflare HTTP {res.status_code}: {res.text[:200]}")
-                if attempt < 3:
-                    time.sleep(backoff[min(attempt, len(backoff) - 1)])
-                    continue
-                raise last_err
-            if res.status_code >= 400:
-                try:
-                    err_json = res.json()
-                    err_detail = err_json.get("errors") or err_json
-                except Exception:
-                    err_detail = res.text[:250]
-                raise RuntimeError(f"Cloudflare HTTP {res.status_code}: {err_detail}")
 
-            ctype = (res.headers.get("content-type") or "").lower()
-            img_bytes = b""
-            if "image/" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P", b"RI"):
-                img_bytes = res.content
-            else:
-                data = res.json()
-                res_obj = data.get("result")
-                b64_img = ""
-                if isinstance(res_obj, dict):
-                    b64_img = res_obj.get("image") or res_obj.get("b64_json") or ""
-                elif isinstance(res_obj, str):
-                    b64_img = res_obj
-                if b64_img:
-                    if "," in b64_img and b64_img.startswith("data:"):
-                        b64_img = b64_img.split(",", 1)[1]
-                    img_bytes = base64.b64decode(b64_img)
+    for model_slug in CF_IMAGE_MODELS:
+        url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{model_slug}"
+        payload = {"prompt": clean_prompt, "steps": 4}
+        for attempt in range(3):
+            elapsed = time.time() - _CF_LAST_CALL
+            if elapsed < _CF_MIN_INTERVAL:
+                time.sleep(_CF_MIN_INTERVAL - elapsed)
+            try:
+                _CF_LAST_CALL = time.time()
+                res = client.post(url, headers=headers, json=payload, timeout=90.0)
+                if res.status_code in (429, 500, 502, 503, 504):
+                    last_err = RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
+                    if attempt < 2:
+                        time.sleep(backoff[min(attempt, len(backoff) - 1)])
+                        continue
+                    break
+                if res.status_code >= 400:
+                    try:
+                        err_json = res.json()
+                        err_detail = err_json.get("errors") or err_json
+                    except Exception:
+                        err_detail = res.text[:250]
+                    raise RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {err_detail}")
+
+                ctype = (res.headers.get("content-type") or "").lower()
+                img_bytes = b""
+                if "image/" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P", b"RI"):
+                    img_bytes = res.content
                 else:
-                    last_err = RuntimeError(
-                        f"Cloudflare returned no image (keys={list(data.keys())}, errors={str(data.get('errors', ''))[:160]})"
-                    )
-                    continue
+                    data = res.json()
+                    res_obj = data.get("result")
+                    b64_img = ""
+                    if isinstance(res_obj, dict):
+                        b64_img = res_obj.get("image") or res_obj.get("b64_json") or ""
+                    elif isinstance(res_obj, str):
+                        b64_img = res_obj
+                    if b64_img:
+                        if "," in b64_img and b64_img.startswith("data:"):
+                            b64_img = b64_img.split(",", 1)[1]
+                        img_bytes = base64.b64decode(b64_img)
+                    else:
+                        last_err = RuntimeError(
+                            f"Cloudflare ({model_slug}) returned no image (keys={list(data.keys())}, errors={str(data.get('errors', ''))[:160]})"
+                        )
+                        continue
 
-            if len(img_bytes) > 2000:
-                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                with open(output_path, "wb") as f:
-                    f.write(img_bytes)
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    print(f"[CF_IMAGE] Saved {output_path} ({os.path.getsize(output_path)} bytes)")
-                    return True
-            last_err = RuntimeError(f"Cloudflare image too small ({len(img_bytes)} bytes)")
-        except Exception as e:
-            last_err = e
-            print(f"[CF_IMAGE] Attempt {attempt + 1} failed: {e}")
-            if attempt < 3:
-                time.sleep(2.0 * (attempt + 1))
-            continue
+                if len(img_bytes) > 2000:
+                    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+                    with open(output_path, "wb") as f:
+                        f.write(img_bytes)
+                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                        print(f"[CF_IMAGE] Saved {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
+                        return True
+                last_err = RuntimeError(f"Cloudflare ({model_slug}) image too small ({len(img_bytes)} bytes)")
+            except Exception as e:
+                last_err = e
+                print(f"[CF_IMAGE] {model_slug} attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                continue
+
     raise last_err or RuntimeError("Cloudflare image generation failed with empty output")
 
 
 def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
-    """Generates a crisp 2D cartoon frame via Cloudflare Workers AI (primary) with Pollinations.ai fallback."""
-    cf_err = None
+    """Generates a crisp 2D cartoon frame via Cloudflare Workers AI (no Pollinations 402 fallback when CF is configured)."""
     if CF_ACCOUNT_ID and CF_API_TOKEN:
-        try:
-            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return
-                raise RuntimeError(f"Cloudflare succeeded but file missing or empty: {output_path}")
-        except Exception as e:
-            cf_err = e
-            print(f"[IMAGE_GEN] Cloudflare failed for {os.path.basename(output_path)}: {e}")
+        if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
+            if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                return
+            raise RuntimeError(f"Cloudflare succeeded but file missing or empty: {output_path}")
+        raise RuntimeError("Cloudflare image generation returned False")
 
+    if not POLLINATIONS_API_KEY:
+        raise RuntimeError("Cloudflare credentials (CF_ACCOUNT_ID / CF_API_TOKEN) are missing on Render, and Pollinations requires a paid API key.")
+
+    # Only reach Pollinations if Cloudflare credentials are not configured at all
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:450]
     encoded = urllib.parse.quote(clean_prompt, safe="")
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
 
     last_err = None
-    # Try flux first, then fallback to default/zimage if flux is busy or rate-limited
     for model_param in ("model=flux&", "model=zimage&", ""):
         seed = random.randint(1000, 999999)
         url = (
@@ -1310,8 +1318,6 @@ def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: 
             last_err = e
             continue
 
-    if cf_err and last_err:
-        raise RuntimeError(f"Cloudflare failed ({cf_err}); Pollinations fallback failed ({last_err})")
     if last_err:
         raise last_err
     raise RuntimeError("Image generation returned an empty image")
