@@ -41,13 +41,65 @@ def _clean_env(*names: str, default: str = "") -> str:
     return default
 
 
+def _load_dotenv_files():
+    """Loads any .env / .env.local file if present so Render Secret Files or local .env work automatically."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(base_dir, ".env"),
+        os.path.join(base_dir, ".env.local"),
+        "/etc/secrets/.env",
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as ef:
+                for raw_line in ef:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and v and not os.getenv(k):
+                        os.environ[k] = v
+        except Exception:
+            pass
+
+
+_load_dotenv_files()
+
+
+def _get_cf_credentials() -> tuple[str, str]:
+    """Dynamically resolves Cloudflare Account ID & API Token from all common env var names."""
+    acc = _clean_env(
+        "CF_ACCOUNT_ID",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_ACC_ID",
+        "CF_ACC_ID",
+        "ACCOUNT_ID",
+    )
+    tok = _clean_env(
+        "CF_API_TOKEN",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_WORKERS_AI_TOKEN",
+        "CF_WORKERS_AI_TOKEN",
+        "CLOUDFLARE_AI_TOKEN",
+        "CF_AI_TOKEN",
+        "CLOUDFLARE_TOKEN",
+        "CF_TOKEN",
+    )
+    return acc, tok
+
+
 BODHAN_API_KEY = _clean_env("BODHAN_API_KEY")
 BODHAN_TRANSLATE_KEY = _clean_env("BODHAN_TRANSLATE_KEY")
 TEAM_PASSCODE = _clean_env("TEAM_PASSCODE", default="myteam123")
 GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
 POLLINATIONS_API_KEY = _clean_env("POLLINATIONS_API_KEY")
-CF_ACCOUNT_ID = _clean_env("CF_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID")
-CF_API_TOKEN = _clean_env("CF_API_TOKEN", "CLOUDFLARE_API_TOKEN")
+CF_ACCOUNT_ID, CF_API_TOKEN = _get_cf_credentials()
 
 
 
@@ -511,25 +563,29 @@ def level_sfx(seg: AudioSegment, target_dbfs: float) -> AudioSegment:
 
 @app.get("/")
 def health_check():
-    cf_ready = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
+    cf_acc, cf_tok = _get_cf_credentials()
+    cf_ready = bool(cf_acc and cf_tok)
     return {
         "status": "ok",
         "service": "Indic Book-to-AudioStory & Animated Reel Backend",
-        "image_provider": "cloudflare" if cf_ready else "pollinations",
-        "cf_account_set": bool(CF_ACCOUNT_ID),
-        "cf_token_set": bool(CF_API_TOKEN),
+        "image_provider": "cloudflare" if cf_ready else "unconfigured",
+        "cf_account_set": bool(cf_acc),
+        "cf_token_set": bool(cf_tok),
     }
 
 
 @app.get("/api/test-image")
 def test_image_provider():
     """Quick diagnostic endpoint to verify Cloudflare Workers AI credentials and permissions."""
-    if not CF_ACCOUNT_ID or not CF_API_TOKEN:
+    cf_acc, cf_tok = _get_cf_credentials()
+    if not cf_acc or not cf_tok:
+        cf_env_names = sorted([k for k in os.environ.keys() if "CF" in k.upper() or "CLOUDFLARE" in k.upper()])
         return {
             "ok": False,
             "error": "Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment",
-            "cf_account_set": bool(CF_ACCOUNT_ID),
-            "cf_token_set": bool(CF_API_TOKEN),
+            "cf_account_set": bool(cf_acc),
+            "cf_token_set": bool(cf_tok),
+            "detected_cf_env_vars": cf_env_names,
         }
     test_path = os.path.join(OUTPUT_DIR, f"test_cf_{uuid.uuid4().hex[:6]}.jpg")
     try:
@@ -1238,8 +1294,12 @@ def _extract_cf_image_bytes(res: httpx.Response, model_slug: str) -> bytes:
 def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
     """Generates a 2D cartoon frame via Cloudflare Workers AI (primary image engine for Antigravity animation)."""
     global _CF_LAST_CALL
-    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
-        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment")
+    cf_acc, cf_tok = _get_cf_credentials()
+    if not (cf_acc and cf_tok):
+        cf_env_names = sorted([k for k in os.environ.keys() if "CF" in k.upper() or "CLOUDFLARE" in k.upper()])
+        raise RuntimeError(
+            f"Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment (cf_account_set={bool(cf_acc)}, cf_token_set={bool(cf_tok)}, detected_vars={cf_env_names})"
+        )
 
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)
@@ -1248,14 +1308,14 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
         aspect_ratio,
     )
     headers = {
-        "Authorization": f"Bearer {CF_API_TOKEN}",
+        "Authorization": f"Bearer {cf_tok}",
         "Content-Type": "application/json",
     }
     last_err = None
     backoff = [2.5, 6.0, 12.0]
 
     for model_slug in CF_IMAGE_MODELS:
-        url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{model_slug}"
+        url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/{model_slug}"
         active_prompt = clean_prompt
         for attempt in range(3):
             elapsed = time.time() - _CF_LAST_CALL
@@ -1317,8 +1377,12 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
 
 def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
     """Primary scene image generator powered by Cloudflare Workers AI."""
-    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
-        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment")
+    cf_acc, cf_tok = _get_cf_credentials()
+    if not (cf_acc and cf_tok):
+        cf_env_names = sorted([k for k in os.environ.keys() if "CF" in k.upper() or "CLOUDFLARE" in k.upper()])
+        raise RuntimeError(
+            f"Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment (cf_account_set={bool(cf_acc)}, cf_token_set={bool(cf_tok)}, detected_vars={cf_env_names})"
+        )
     if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
         if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
             return
