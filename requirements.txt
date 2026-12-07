@@ -7,3 +7,4 @@ pymupdf
 ebooklib
 beautifulsoup4
 Pillow
+huggingface_hub
