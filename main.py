@@ -1298,8 +1298,6 @@ _CF_MIN_INTERVAL = 1.0
 
 CF_IMAGE_MODELS = (
     "@cf/black-forest-labs/flux-1-schnell",
-    "@cf/black-forest-labs/flux-2-klein-4b",
-    "@cf/bytedance/stable-diffusion-xl-lightning",
 )
 
 
@@ -1474,7 +1472,10 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
             try:
                 _GEMINI_IMG_LAST_CALL = time.time()
                 res = client.post(url, headers=headers, json=payload, timeout=90.0)
-                if res.status_code in (429, 500, 502, 503, 504):
+                if res.status_code == 429:
+                    last_err = RuntimeError(f"Gemini ({model_slug}) HTTP 429 quota exceeded")
+                    break
+                if res.status_code in (500, 502, 503, 504):
                     last_err = RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
                     if attempt < 2:
                         time.sleep(backoff[min(attempt, len(backoff) - 1)])
@@ -1528,20 +1529,18 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
 
 
 def generate_pollinations_api_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Tier 3 (Tertiary): Generates a 2D cartoon frame via Pollinations.ai using POLLINATIONS_API_KEY."""
-    if not POLLINATIONS_API_KEY:
-        raise RuntimeError("Missing POLLINATIONS_API_KEY")
-
+    """Generates a 2D cartoon frame via Pollinations.ai."""
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)[:450]
     encoded = urllib.parse.quote(clean_prompt, safe="")
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
+    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
     last_err = None
 
-    for model_param in ("model=flux&", "model=zimage&", ""):
+    for base_url in ("https://image.pollinations.ai/prompt/", "https://gen.pollinations.ai/image/"):
+      for model_param in ("model=flux&", ""):
         seed = random.randint(1000, 999999)
         url = (
-            f"https://gen.pollinations.ai/image/{encoded}"
+            f"{base_url}{encoded}"
             f"?{model_param}width={ar['w']}&height={ar['h']}&nologo=true&seed={seed}"
         )
         try:
@@ -1660,7 +1659,7 @@ def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, as
             print(f"[IMAGE_WATERFALL] Hugging Face failed for {os.path.basename(output_path)}: {e}")
 
     # Tier 4: Pollinations.ai
-    if POLLINATIONS_API_KEY:
+    if True:
         try:
             if generate_pollinations_api_image(client, prompt, output_path, aspect_ratio):
                 if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
