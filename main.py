@@ -1441,9 +1441,9 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
                 time.sleep(_CF_MIN_INTERVAL - elapsed)
 
             payload = (
-                {"prompt": active_prompt, "num_steps": 4}
+                {"prompt": active_prompt, "steps": 4}
                 if "flux-1-schnell" in model_slug
-                else {"prompt": active_prompt, "num_steps": 8 if "lightning" in model_slug else 20, "width": ar["w"], "height": ar["h"]}
+                else {"prompt": active_prompt, "steps": 8 if "lightning" in model_slug else 20, "width": ar["w"], "height": ar["h"]}
             )
             try:
                 _CF_LAST_CALL = time.time()
@@ -1589,54 +1589,44 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
 
 HF_IMAGE_MODELS = (
     "black-forest-labs/FLUX.1-schnell",
-    "stabilityai/stable-diffusion-xl-base-1.0",
+    "black-forest-labs/FLUX.1-dev",
 )
 
 
 def generate_huggingface_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16", token: Optional[str] = None) -> bool:
-    """Generates a 2D cartoon frame via Hugging Face Inference Router using HF_TOKEN."""
+    """Generates an image through Hugging Face Inference Providers using HF_TOKEN."""
     hf_tok = token or _get_hf_token()
     if not hf_tok:
         raise RuntimeError("Missing HF_TOKEN on Render Environment")
 
+    try:
+        from huggingface_hub import InferenceClient
+    except ImportError as e:
+        raise RuntimeError("Hugging Face client is missing; redeploy after installing requirements.txt") from e
+
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)
-    headers = {
-        "Authorization": f"Bearer {hf_tok}",
-        "Content-Type": "application/json",
-    }
     last_err = None
+    hf_client = InferenceClient(provider="fal-ai", api_key=hf_tok, timeout=90)
 
     for model_id in HF_IMAGE_MODELS:
-        endpoints = [
-            f"https://router.huggingface.co/hf-inference/models/{model_id}",
-            f"https://api-inference.huggingface.co/models/{model_id}",
-        ]
-        for url in endpoints:
-            for attempt in range(2):
-                try:
-                    res = client.post(
-                        url,
-                        headers=headers,
-                        json={
-                            "inputs": clean_prompt,
-                            "parameters": {"width": ar["w"], "height": ar["h"]},
-                        },
-                        timeout=90.0,
-                    )
-                    if res.status_code in (429, 503):
-                        time.sleep(3.5)
-                        continue
-                    if res.status_code >= 400:
-                        last_err = RuntimeError(f"HF ({model_id}) HTTP {res.status_code}: {res.text[:180]}")
-                        break
-                    if _write_verified_image(res.content, output_path, aspect_ratio):
-                        print(f"[HF_IMAGE] Saved verified image {output_path} via {model_id} ({os.path.getsize(output_path)} bytes)")
-                        return True
-                    last_err = RuntimeError(f"HF ({model_id}) returned non-image or small response ({len(res.content)} bytes)")
-                except Exception as e:
-                    last_err = e
-                    break
+        try:
+            image = hf_client.text_to_image(
+                prompt=clean_prompt,
+                model=model_id,
+                width=ar["w"],
+                height=ar["h"],
+            )
+            import io
+            image_buffer = io.BytesIO()
+            image.save(image_buffer, format="PNG")
+            image_bytes = image_buffer.getvalue()
+            if _write_verified_image(image_bytes, output_path, aspect_ratio):
+                print(f"[HF_IMAGE] Saved verified image {output_path} via {model_id} ({os.path.getsize(output_path)} bytes)")
+                return True
+            last_err = RuntimeError(f"HF ({model_id}) returned invalid/small image ({len(image_bytes)} bytes)")
+        except Exception as e:
+            last_err = e
 
     raise last_err or RuntimeError("Hugging Face image generation failed")
 
