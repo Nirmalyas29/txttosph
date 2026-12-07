@@ -91,7 +91,8 @@ def _prune_old_jobs():
                     os.remove(p)
                 except OSError:
                     pass
-OUTPUT_DIR = tempfile.mkdtemp(prefix="audiostory_")
+OUTPUT_DIR = os.path.join(tempfile.gettempdir(), "txttosph_audiostory")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 SFX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")
 SFX_CACHE_DIR = os.path.join(OUTPUT_DIR, "sfx_cache")
 os.makedirs(SFX_CACHE_DIR, exist_ok=True)
@@ -1190,36 +1191,87 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 _CF_LAST_CALL = 0.0
-_CF_MIN_INTERVAL = 1.2
+_CF_MIN_INTERVAL = 1.0
 
 
 CF_IMAGE_MODELS = (
     "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/bytedance/stable-diffusion-xl-lightning",
     "@cf/stabilityai/stable-diffusion-xl-base-1.0",
 )
 
 
+def _sanitize_image_prompt(prompt: str, aspect_ratio: str = "9:16") -> str:
+    """Keeps prompts clean ASCII, deduplicates base style, and fits Cloudflare Workers AI token limits."""
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    ascii_only = re.sub(r"[^\x20-\x7E]", " ", str(prompt or ""))
+    # Avoid duplicating CARTOON_BASE_STYLE if already appended upstream
+    if CARTOON_BASE_STYLE in ascii_only:
+        base = ascii_only.replace(CARTOON_BASE_STYLE, " ").strip(" ,.")
+        combined = f"{base}, {CARTOON_BASE_STYLE}, {ar['prompt']}"
+    else:
+        combined = f"{ascii_only}, {CARTOON_BASE_STYLE}, {ar['prompt']}"
+    return re.sub(r"\s+", " ", combined).strip()[:850]
+
+
+def _extract_cf_image_bytes(res: httpx.Response, model_slug: str) -> bytes:
+    """Extracts raw image bytes whether Cloudflare returns binary image/* or JSON base64."""
+    ctype = (res.headers.get("content-type") or "").lower()
+    if "image/" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P", b"RI"):
+        return res.content
+    data = res.json()
+    res_obj = data.get("result")
+    b64_img = ""
+    if isinstance(res_obj, dict):
+        b64_img = res_obj.get("image") or res_obj.get("b64_json") or ""
+    elif isinstance(res_obj, str):
+        b64_img = res_obj
+    if b64_img:
+        if "," in b64_img and b64_img.startswith("data:"):
+            b64_img = b64_img.split(",", 1)[1]
+        return base64.b64decode(b64_img)
+    raise RuntimeError(
+        f"Cloudflare ({model_slug}) returned no image (keys={list(data.keys())}, errors={str(data.get('errors', ''))[:160]})"
+    )
+
+
 def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Generates a 2D cartoon frame exclusively via Cloudflare Workers AI."""
+    """Generates a 2D cartoon frame via Cloudflare Workers AI (primary image engine for Antigravity animation)."""
     global _CF_LAST_CALL
     if not (CF_ACCOUNT_ID and CF_API_TOKEN):
-        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN")
+        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment")
+
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:1800]
+    clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)
+    safe_fallback_prompt = _sanitize_image_prompt(
+        "Expressive 2D Indian cartoon characters in a vivid dramatic story scene, clean colorful background",
+        aspect_ratio,
+    )
     headers = {
         "Authorization": f"Bearer {CF_API_TOKEN}",
         "Content-Type": "application/json",
     }
     last_err = None
-    backoff = [4.0, 9.0, 16.0]
+    backoff = [2.5, 6.0, 12.0]
 
     for model_slug in CF_IMAGE_MODELS:
         url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{model_slug}"
-        payload = {"prompt": clean_prompt, "steps": 4}
+        active_prompt = clean_prompt
         for attempt in range(3):
             elapsed = time.time() - _CF_LAST_CALL
             if elapsed < _CF_MIN_INTERVAL:
                 time.sleep(_CF_MIN_INTERVAL - elapsed)
+
+            if "flux-1-schnell" in model_slug:
+                payload = {"prompt": active_prompt, "num_steps": 4}
+            else:
+                payload = {
+                    "prompt": active_prompt,
+                    "num_steps": 8 if "lightning" in model_slug else 20,
+                    "width": ar["w"],
+                    "height": ar["h"],
+                }
+
             try:
                 _CF_LAST_CALL = time.time()
                 res = client.post(url, headers=headers, json=payload, timeout=90.0)
@@ -1229,36 +1281,22 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
                         time.sleep(backoff[min(attempt, len(backoff) - 1)])
                         continue
                     break
+
                 if res.status_code >= 400:
                     try:
                         err_json = res.json()
-                        err_detail = err_json.get("errors") or err_json
+                        err_detail = str(err_json.get("errors") or err_json)
                     except Exception:
                         err_detail = res.text[:250]
-                    raise RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {err_detail}")
-
-                ctype = (res.headers.get("content-type") or "").lower()
-                img_bytes = b""
-                if "image/" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P", b"RI"):
-                    img_bytes = res.content
-                else:
-                    data = res.json()
-                    res_obj = data.get("result")
-                    b64_img = ""
-                    if isinstance(res_obj, dict):
-                        b64_img = res_obj.get("image") or res_obj.get("b64_json") or ""
-                    elif isinstance(res_obj, str):
-                        b64_img = res_obj
-                    if b64_img:
-                        if "," in b64_img and b64_img.startswith("data:"):
-                            b64_img = b64_img.split(",", 1)[1]
-                        img_bytes = base64.b64decode(b64_img)
-                    else:
-                        last_err = RuntimeError(
-                            f"Cloudflare ({model_slug}) returned no image (keys={list(data.keys())}, errors={str(data.get('errors', ''))[:160]})"
-                        )
+                    last_err = RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {err_detail}")
+                    # If prompt triggered safety/validation filter on HTTP 400, retry immediately with safe_fallback_prompt
+                    if res.status_code == 400 and active_prompt != safe_fallback_prompt:
+                        print(f"[CF_IMAGE] Retrying {model_slug} with sanitized safe prompt after HTTP 400")
+                        active_prompt = safe_fallback_prompt
                         continue
+                    break
 
+                img_bytes = _extract_cf_image_bytes(res, model_slug)
                 if len(img_bytes) > 2000:
                     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
                     with open(output_path, "wb") as f:
@@ -1271,56 +1309,25 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
                 last_err = e
                 print(f"[CF_IMAGE] {model_slug} attempt {attempt + 1} failed: {e}")
                 if attempt < 2:
-                    time.sleep(2.0 * (attempt + 1))
+                    time.sleep(1.5 * (attempt + 1))
                 continue
 
     raise last_err or RuntimeError("Cloudflare image generation failed with empty output")
 
 
-def generate_pollinations_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
-    """Generates a crisp 2D cartoon frame via Cloudflare Workers AI (no Pollinations 402 fallback when CF is configured)."""
-    if CF_ACCOUNT_ID and CF_API_TOKEN:
-        if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                return
-            raise RuntimeError(f"Cloudflare succeeded but file missing or empty: {output_path}")
-        raise RuntimeError("Cloudflare image generation returned False")
+def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
+    """Primary scene image generator powered by Cloudflare Workers AI."""
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment")
+    if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+            return
+        raise RuntimeError(f"Cloudflare succeeded but file missing or empty: {output_path}")
+    raise RuntimeError("Cloudflare image generation returned False")
 
-    if not POLLINATIONS_API_KEY:
-        raise RuntimeError("Cloudflare credentials (CF_ACCOUNT_ID / CF_API_TOKEN) are missing on Render, and Pollinations requires a paid API key.")
 
-    # Only reach Pollinations if Cloudflare credentials are not configured at all
-    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    clean_prompt = re.sub(r"\s+", " ", f"{prompt}, {ar['prompt']}").strip()[:450]
-    encoded = urllib.parse.quote(clean_prompt, safe="")
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
-
-    last_err = None
-    for model_param in ("model=flux&", "model=zimage&", ""):
-        seed = random.randint(1000, 999999)
-        url = (
-            f"https://gen.pollinations.ai/image/{encoded}"
-            f"?{model_param}width={ar['w']}&height={ar['h']}&nologo=true&seed={seed}"
-        )
-        try:
-            res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
-            if res.status_code == 429:
-                time.sleep(4.0)
-                res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
-            res.raise_for_status()
-            ctype = (res.headers.get("content-type") or "").lower()
-            if len(res.content) > 2000 and ("image" in ctype or res.content[:2] in (b"\xff\xd8", b"\x89P")):
-                with open(output_path, "wb") as f:
-                    f.write(res.content)
-                return
-            last_err = RuntimeError(f"Non-image response ({ctype}, {len(res.content)} bytes)")
-        except Exception as e:
-            last_err = e
-            continue
-
-    if last_err:
-        raise last_err
-    raise RuntimeError("Image generation returned an empty image")
+# Backward-compatible alias so any legacy call routes straight to Cloudflare Workers AI
+generate_pollinations_image = generate_scene_image
 
 
 # Camera moves per tone: energetic for comedy/sales, slow and gentle for devotional.
@@ -1471,12 +1478,28 @@ def build_reel_video(
             idxs = list(range(b_start, min(b_start + batch_size, total)))
             clips = []
             for gi in idxs:
-                # Full-frame animated scene (no small bottom avatar overlay)
                 render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
                 clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
                 render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
-                clips.append(clip_path)
                 temp_files.append(clip_path)
+
+                # Apply Antigravity 2D lip-sync character animation overlay if enabled for this scene
+                ls = lipsync_meta[gi] if (lipsync_meta and gi < len(lipsync_meta)) else None
+                if ls and isinstance(ls, dict) and ls.get("rms"):
+                    ov_mov = os.path.join(OUTPUT_DIR, f"{job_id}_ls_{gi}.mov")
+                    ov_clip = os.path.join(OUTPUT_DIR, f"{job_id}_kbls_{gi}.mp4")
+                    temp_files.extend([ov_mov, ov_clip])
+                    if render_lipsync_overlay_mov(
+                        rms_env=ls["rms"],
+                        emotion=ls.get("emotion", "neutral"),
+                        speaker_name=ls.get("voice", "A"),
+                        out_mov=ov_mov,
+                        fps=12,
+                        size=190,
+                    ) and overlay_lipsync_on_clip(clip_path, ov_mov, ov_clip, aspect_ratio):
+                        clip_path = ov_clip
+
+                clips.append(clip_path)
                 if job_id in JOBS:
                     done_count = gi + 1
                     elapsed_r = time.time() - render_t0
@@ -1674,15 +1697,16 @@ def process_job(
                     last_sfx_cue, last_sfx_pos = cue, chunk_end_ms
                     effective_pause_ms = max(base_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
 
-                full_narration += seg + AudioSegment.silent(duration=effective_pause_ms)
-                chunk_sec = (seg_ms + effective_pause_ms) / 1000.0
+                scene_audio = seg + AudioSegment.silent(duration=effective_pause_ms)
+                full_narration += scene_audio
+                chunk_sec = len(scene_audio) / 1000.0
 
-                # Auto-generate multiple synced 2D cartoon frames per chunk
+                # Auto-generate multiple synced 2D cartoon frames per chunk via Cloudflare Workers AI
                 if output_format == "video" and analysis["scene_prompts"]:
                     per_scene_sec = chunk_sec / len(analysis["scene_prompts"])
                     for s_idx, prompt in enumerate(analysis["scene_prompts"]):
                         img_path = os.path.join(OUTPUT_DIR, f"{job_id}_scene_{idx}_{s_idx}.jpg")
-                        generate_pollinations_image(client, prompt, img_path, aspect_ratio)
+                        generate_scene_image(client, prompt, img_path, aspect_ratio)
                         image_paths.append(img_path)
                         scene_durations.append(per_scene_sec)
 
