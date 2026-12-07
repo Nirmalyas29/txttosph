@@ -1257,6 +1257,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 _GEMINI_IMG_LAST_CALL = 0.0
 _GEMINI_IMG_MIN_INTERVAL = 1.0
+_GEMINI_IMG_COOLDOWN_UNTIL = 0.0
+_GEMINI_IMG_COOLDOWN_SEC = 600
+
+
+def _is_quota_exhausted(body: str) -> bool:
+    b = (body or "").lower()
+    return any(k in b for k in ("quota", "billing", "resource_exhausted", "exceeded your current"))
 
 GEMINI_IMAGE_MODELS = (
     "gemini-2.5-flash-image",
@@ -1288,7 +1295,7 @@ def _sanitize_image_prompt(prompt: str, aspect_ratio: str = "9:16") -> str:
 
 def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
     """Primary 2D cartoon frame generator via Google Gemini API (GEMINI_API_KEY) for full-frame animation."""
-    global _GEMINI_IMG_LAST_CALL
+    global _GEMINI_IMG_LAST_CALL, _GEMINI_IMG_COOLDOWN_UNTIL
     if not GEMINI_API_KEY:
         raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
 
@@ -1304,6 +1311,7 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
     }
     last_err = None
     backoff = [2.0, 5.0, 10.0]
+    quota_hits = 0
 
     for model_slug in GEMINI_IMAGE_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_slug}:generateContent"
@@ -1329,6 +1337,11 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
             try:
                 _GEMINI_IMG_LAST_CALL = time.time()
                 res = client.post(url, headers=headers, json=payload, timeout=90.0)
+                if res.status_code == 429 and _is_quota_exhausted(res.text):
+                    # Daily/plan quota is gone: retrying only wastes minutes. Try the next model once, then give up.
+                    last_err = RuntimeError(f"Gemini ({model_slug}) HTTP 429: quota exceeded")
+                    quota_hits += 1
+                    break
                 if res.status_code in (429, 500, 502, 503, 504):
                     last_err = RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
                     if attempt < 2:
@@ -1381,6 +1394,9 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
                     time.sleep(1.5 * (attempt + 1))
                 continue
 
+    if quota_hits >= len(GEMINI_IMAGE_MODELS):
+        _GEMINI_IMG_COOLDOWN_UNTIL = time.time() + _GEMINI_IMG_COOLDOWN_SEC
+        print(f"[GEMINI_IMAGE] quota exhausted on every model; using backup image providers for {_GEMINI_IMG_COOLDOWN_SEC // 60} min")
     raise last_err or RuntimeError("Gemini image generation failed with empty output")
 
 
@@ -1446,36 +1462,124 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
     raise last_err or RuntimeError("Cloudflare backup image generation failed")
 
 
-def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
-    """Primary scene image generator powered by GEMINI_API_KEY (with optional Cloudflare fallback if configured)."""
-    gemini_err = None
-    if GEMINI_API_KEY:
+def generate_pollinations_free(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Free keyless backup (Pollinations flux). POLLINATIONS_API_KEY is used if set."""
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    clean = _sanitize_image_prompt(prompt, aspect_ratio)
+    encoded = urllib.parse.quote(clean[:700])
+    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
+    last_err = None
+    bases = ("https://image.pollinations.ai/prompt/", "https://gen.pollinations.ai/image/")
+    for attempt in range(3):
+        base = bases[attempt % len(bases)]
+        url = f"{base}{encoded}?model=flux&width={ar['w']}&height={ar['h']}&nologo=true&seed={random.randint(1000, 999999)}"
         try:
-            if generate_gemini_image(client, prompt, output_path, aspect_ratio):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return
-                raise RuntimeError(f"Gemini succeeded but file missing or empty: {output_path}")
+            res = client.get(url, headers=headers, timeout=75.0, follow_redirects=True)
+            if res.status_code == 429:
+                time.sleep(3 * (attempt + 1))
+                last_err = RuntimeError("Pollinations HTTP 429 (busy)")
+                continue
+            res.raise_for_status()
+            if len(res.content) > 2000 and (res.content[:2] in (b"\xff\xd8", b"\x89P") or res.content[:4] == b"RIFF"):
+                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+                with open(output_path, "wb") as f:
+                    f.write(res.content)
+                return True
+            last_err = RuntimeError("Pollinations returned a non-image response")
         except Exception as e:
-            gemini_err = e
-            print(f"[IMAGE_GEN] Gemini image failed for {os.path.basename(output_path)}: {e}")
+            last_err = e
+            time.sleep(1.5)
+    raise last_err or RuntimeError("Pollinations failed")
+
+
+def generate_placeholder_frame(prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Last resort: a clean gradient 'storyboard card' so the draft still completes.
+    Colours come from the prompt text, so neighbouring scenes look different. Replace it later with 'Regenerate visual'."""
+    import hashlib
+    from PIL import Image, ImageDraw, ImageFilter
+
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    w, h = int(ar["w"]), int(ar["h"])
+    digest = hashlib.sha256(str(prompt).encode("utf-8", "ignore")).digest()
+    rnd = random.Random(digest)
+
+    def col(i, lo=70, hi=210):
+        return tuple(lo + digest[(i + k) % 32] % (hi - lo) for k in range(3))
+
+    c1, c2 = col(0), col(7)
+    small_w, small_h = 64, max(64, int(64 * h / w))
+    grad = Image.new("RGB", (small_w, small_h))
+    px = grad.load()
+    for y in range(small_h):
+        for x in range(small_w):
+            t = (y / small_h * 0.8) + (x / small_w * 0.2)
+            px[x, y] = tuple(int(c1[k] * (1 - t) + c2[k] * t) for k in range(3))
+    img = grad.resize((w, h), Image.BICUBIC)
+    draw = ImageDraw.Draw(img, "RGBA")
+    for _ in range(7):  # soft bokeh circles
+        r = rnd.randint(int(w * 0.08), int(w * 0.28))
+        cx, cy = rnd.randint(0, w), rnd.randint(0, h)
+        c = col(rnd.randint(0, 20), 120, 255)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*c, 55))
+    # simple character silhouette on a ground line
+    ground = int(h * 0.82)
+    draw.rectangle([0, ground, w, h], fill=(0, 0, 0, 60))
+    for i, fx in enumerate((0.34, 0.66)):
+        cx = int(w * fx)
+        body_h = int(h * 0.26)
+        head_r = int(w * 0.075)
+        shade = (20, 20, 40, 190)
+        draw.rounded_rectangle([cx - int(w * 0.09), ground - body_h, cx + int(w * 0.09), ground], radius=int(w * 0.04), fill=shade)
+        draw.ellipse([cx - head_r, ground - body_h - head_r * 2 + 8, cx + head_r, ground - body_h + 8], fill=shade)
+    img = img.filter(ImageFilter.GaussianBlur(1.2))
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    img.convert("RGB").save(output_path, "JPEG", quality=88)
+    return os.path.exists(output_path) and os.path.getsize(output_path) > 2000
+
+
+def _file_ok(path: str) -> bool:
+    return os.path.exists(path) and os.path.getsize(path) > 2000
+
+
+IMAGE_PROVIDER_LOG: list = []  # last few notes, shown by /api/status warnings
+
+
+def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
+    """Never fails the draft because of one provider. Order:
+    Gemini (skipped while its quota is exhausted) -> Cloudflare (if configured) -> Pollinations (free) -> local placeholder.
+    Returns the name of the provider that produced the frame."""
+    errors = []
+
+    if GEMINI_API_KEY and time.time() >= _GEMINI_IMG_COOLDOWN_UNTIL:
+        try:
+            if generate_gemini_image(client, prompt, output_path, aspect_ratio) and _file_ok(output_path):
+                return "gemini"
+        except Exception as e:
+            errors.append(f"Gemini: {str(e)[:120]}")
 
     cf_acc, cf_tok = _get_cf_credentials()
     if cf_acc and cf_tok:
         try:
-            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return
-        except Exception as cf_e:
-            if gemini_err:
-                raise RuntimeError(f"Gemini image failed ({gemini_err}); Cloudflare backup failed ({cf_e})")
-            raise cf_e
+            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio) and _file_ok(output_path):
+                return "cloudflare"
+        except Exception as e:
+            errors.append(f"Cloudflare: {str(e)[:120]}")
 
-    if gemini_err:
-        raise gemini_err
-    raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
+    try:
+        if generate_pollinations_free(client, prompt, output_path, aspect_ratio) and _file_ok(output_path):
+            return "pollinations"
+    except Exception as e:
+        errors.append(f"Pollinations: {str(e)[:120]}")
+
+    print(f"[IMAGE_GEN] all providers failed for {os.path.basename(output_path)}: {' | '.join(errors)}; using placeholder")
+    IMAGE_PROVIDER_LOG.append(" | ".join(errors))
+    del IMAGE_PROVIDER_LOG[:-5]
+    if generate_placeholder_frame(prompt, output_path, aspect_ratio):
+        return "placeholder"
+    raise RuntimeError("Image generation failed: " + " | ".join(errors))
 
 
-# Backward-compatible alias so every draft/storyboard/reel route uses Gemini primary image generation
+# Backward-compatible alias so every draft/storyboard/reel route uses the same resilient chain
 generate_pollinations_image = generate_scene_image
 
 
