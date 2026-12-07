@@ -92,10 +92,6 @@ def _get_hf_tokens() -> list[str]:
     )
 
 
-def _get_pollinations_keys() -> list[str]:
-    return _env_key_list("POLLINATIONS_API_KEYS", "POLLINATIONS_API_KEY", numbered_prefixes=("POLLINATIONS_API_KEY",))
-
-
 def _load_dotenv_files():
     """Loads any .env / .env.local file if present so Render Secret Files or local .env work automatically."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -157,7 +153,6 @@ BODHAN_API_KEY = _clean_env("BODHAN_API_KEY")
 BODHAN_TRANSLATE_KEY = _clean_env("BODHAN_TRANSLATE_KEY")
 TEAM_PASSCODE = _clean_env("TEAM_PASSCODE")
 GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
-POLLINATIONS_API_KEY = _clean_env("POLLINATIONS_API_KEY")
 HF_TOKEN = _get_hf_token()
 CF_ACCOUNT_ID, CF_API_TOKEN = _get_cf_credentials()
 
@@ -628,14 +623,12 @@ def health_check():
     cf_tokens = _get_cf_tokens()
     gemini_keys = _get_gemini_image_keys()
     hf_tokens = _get_hf_tokens()
-    poll_keys = _get_pollinations_keys()
     cf_ready = bool(cf_acc and cf_tokens)
     gemini_ready = bool(gemini_keys)
     hf_ready = bool(hf_tokens)
-    poll_ready = bool(poll_keys)
     primary = (
         "cloudflare" if cf_ready
-        else ("gemini" if gemini_ready else ("huggingface" if hf_ready else ("pollinations" if poll_ready else "unconfigured")))
+        else ("gemini" if gemini_ready else ("huggingface" if hf_ready else "unconfigured"))
     )
     return {
         "status": "ok",
@@ -646,35 +639,31 @@ def health_check():
         "cf_token_set": bool(cf_tok),
         "gemini_key_set": gemini_ready,
         "hf_key_set": hf_ready,
-        "pollinations_key_set": poll_ready,
         "gemini_video_key_count": len(_get_gemini_video_keys()),
         "gemini_video_model": _clean_env("GEMINI_VIDEO_MODEL", default="gemini-omni-1.2-flash"),
         "image_key_counts": {
             "cloudflare": len(cf_tokens),
             "gemini": len(gemini_keys),
             "huggingface": len(hf_tokens),
-            "pollinations": len(poll_keys),
         },
     }
 
 
 @app.get("/api/test-image")
 def test_image_provider():
-    """Diagnostic endpoint verifying Cloudflare, Gemini, Hugging Face, and Pollinations image generation."""
+    """Diagnostic endpoint verifying the configured Cloudflare, Gemini, and Hugging Face providers."""
     cf_acc, cf_tok = _get_cf_credentials()
     cf_tokens = _get_cf_tokens()
     gemini_keys = _get_gemini_image_keys()
     hf_tokens = _get_hf_tokens()
-    poll_keys = _get_pollinations_keys()
-    if not (cf_acc and cf_tokens) and not gemini_keys and not hf_tokens and not poll_keys:
+    if not (cf_acc and cf_tokens) and not gemini_keys and not hf_tokens:
         return {
             "ok": False,
-            "error": "No image provider keys configured (need Cloudflare, Gemini, Hugging Face, or Pollinations credentials)",
+            "error": "No image provider keys configured (need Cloudflare, Gemini, or Hugging Face credentials)",
             "cf_account_set": bool(cf_acc),
             "cf_token_set": bool(cf_tok),
             "gemini_key_set": bool(gemini_keys),
             "hf_key_set": bool(hf_tokens),
-            "pollinations_key_set": bool(poll_keys),
         }
     test_path = os.path.join(OUTPUT_DIR, f"test_img_{uuid.uuid4().hex[:6]}.jpg")
     try:
@@ -690,7 +679,6 @@ def test_image_provider():
             "cf_ready": bool(cf_acc and cf_tok),
             "gemini_ready": bool(gemini_keys),
             "hf_ready": bool(hf_tokens),
-            "pollinations_ready": bool(poll_keys),
         }
     except Exception as e:
         return {
@@ -699,7 +687,6 @@ def test_image_provider():
             "cf_ready": bool(cf_acc and cf_tok),
             "gemini_ready": bool(gemini_keys),
             "hf_ready": bool(hf_tokens),
-            "pollinations_ready": bool(poll_keys),
         }
 
 
@@ -1600,41 +1587,6 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
     raise last_err or RuntimeError("Gemini image generation failed")
 
 
-def generate_pollinations_api_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16", api_key: Optional[str] = None) -> bool:
-    """Generates a 2D cartoon frame via Pollinations.ai."""
-    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)[:450]
-    encoded = urllib.parse.quote(clean_prompt, safe="")
-    api_key = api_key or POLLINATIONS_API_KEY
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    last_err = None
-
-    for base_url in ("https://image.pollinations.ai/prompt/", "https://gen.pollinations.ai/image/"):
-      for model_param in ("model=flux&", ""):
-        seed = random.randint(1000, 999999)
-        url = (
-            f"{base_url}{encoded}"
-            f"?{model_param}width={ar['w']}&height={ar['h']}&nologo=true&seed={seed}"
-        )
-        try:
-            res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
-            if res.status_code == 429:
-                time.sleep(3.5)
-                res = client.get(url, headers=headers, timeout=90.0, follow_redirects=True)
-            if res.status_code >= 400:
-                last_err = RuntimeError(f"Pollinations HTTP {res.status_code}: {res.text[:200]}")
-                continue
-            if _write_verified_image(res.content, output_path, aspect_ratio):
-                print(f"[POLLINATIONS_IMAGE] Saved verified image {output_path} ({os.path.getsize(output_path)} bytes)")
-                return True
-            last_err = RuntimeError(f"Pollinations returned non-image response ({len(res.content)} bytes)")
-        except Exception as e:
-            last_err = e
-            continue
-
-    raise last_err or RuntimeError("Pollinations image generation failed")
-
-
 HF_IMAGE_MODELS = (
     "black-forest-labs/FLUX.1-schnell",
     "stabilityai/stable-diffusion-xl-base-1.0",
@@ -1691,7 +1643,7 @@ def generate_huggingface_image(client: httpx.Client, prompt: str, output_path: s
 
 def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> str:
     """
-    Image generator across free/configured providers (never fails on paid Pollinations 402):
+    Try configured image providers in order, rotating through every key before moving on:
     1. Cloudflare Workers AI (`CF_ACCOUNT_ID` + `CF_API_TOKEN`)
     2. Google Gemini (`GEMINI_API_KEY`)
     3. Hugging Face Inference (`HF_TOKEN`)
@@ -1701,8 +1653,6 @@ def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, as
     cf_tokens = _get_cf_tokens()
     gemini_keys = _get_gemini_image_keys()
     hf_tokens = _get_hf_tokens()
-    pollinations_keys = _get_pollinations_keys()
-
     # Tier 1: Cloudflare Workers AI (primary free-tier image engine)
     if cf_acc and cf_tokens:
         for index, token in enumerate(cf_tokens, start=1):
@@ -1737,23 +1687,9 @@ def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, as
                 errors.append(f"HuggingFace key {index}: {str(e)[:140]}")
                 print(f"[IMAGE_WATERFALL] Hugging Face key {index} failed for {os.path.basename(output_path)}: {str(e)[:140]}")
 
-    # Pollinations was implemented previously but never reached by the provider waterfall.
-    for index, api_key in enumerate(pollinations_keys, start=1):
-        try:
-            if generate_pollinations_api_image(client, prompt, output_path, aspect_ratio, api_key):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return f"pollinations-key-{index}"
-        except Exception as e:
-            errors.append(f"Pollinations key {index}: {str(e)[:140]}")
-            print(f"[IMAGE_WATERFALL] Pollinations key {index} failed for {os.path.basename(output_path)}: {str(e)[:140]}")
-
     if errors:
         raise RuntimeError("Image providers failed -> " + " | ".join(errors))
-    raise RuntimeError("No image provider keys configured (set Cloudflare, Gemini, Hugging Face, or Pollinations image keys)")
-
-
-# Backward-compatible alias used across all draft/storyboard/reel endpoints
-generate_pollinations_image = generate_scene_image
+    raise RuntimeError("No image provider keys configured (set Cloudflare, Gemini, or Hugging Face image keys)")
 
 
 # Camera moves per tone: energetic for comedy/sales, slow and gentle for devotional.
@@ -2846,7 +2782,7 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
                 img_path = os.path.join(OUTPUT_DIR, img_filename)
                 image_ok = False
                 try:
-                    generate_pollinations_image(client, prompt, img_path, req.aspect_ratio)
+                    generate_scene_image(client, prompt, img_path, req.aspect_ratio)
                     image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
                 except Exception as img_err:
                     JOBS[job_id]["image_error"] = f"Scene {idx + 1}: {str(img_err)[:200]}"
@@ -2946,7 +2882,7 @@ def regenerate_scene_image(req: RegenerateImageRequest, x_passcode: str = Header
     if "2D" not in full_prompt and "cartoon" not in full_prompt.lower():
         full_prompt = f"{full_prompt}, {CARTOON_BASE_STYLE}"
     with httpx.Client(timeout=90.0) as client:
-        generate_pollinations_image(client, full_prompt, img_path, req.aspect_ratio)
+        generate_scene_image(client, full_prompt, img_path, req.aspect_ratio)
     return {
         "image_file": img_filename,
         "image_url": f"/api/scene-image/{req.draft_id}/{img_filename}",
@@ -3075,7 +3011,7 @@ def process_storyboard_job(
                             or f"2D Indian cartoon animatic scene, {CARTOON_BASE_STYLE}"
                         )
                         img_path = os.path.join(OUTPUT_DIR, f"{job_id}_sb_gen_{idx}.jpg")
-                        generate_pollinations_image(client, prompt, img_path, aspect_ratio)
+                        generate_scene_image(client, prompt, img_path, aspect_ratio)
                     if not os.path.exists(img_path) or os.path.getsize(img_path) <= 2000:
                         raise RuntimeError(f"Scene {idx + 1} image failed to save on disk")
                     image_paths.append(img_path)
@@ -3603,7 +3539,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 img_path = os.path.join(OUTPUT_DIR, img_filename)
                 image_ok = False
                 try:
-                    generate_pollinations_image(client, vprompt, img_path, req.aspect_ratio)
+                    generate_scene_image(client, vprompt, img_path, req.aspect_ratio)
                     image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
                 except Exception as img_err:
                     JOBS[job_id]["image_error"] = f"Scene {idx + 1}: {str(img_err)[:200]}"
