@@ -2846,7 +2846,7 @@ class DraftStoryboardRequest(BaseModel):
     visual_style: str = "2D Indian Cartoon"
     aspect_ratio: str = "9:16"
     enable_sfx: bool = True
-    preview: bool = True
+    preview: bool = False
 
 
 def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRequest):
@@ -2863,9 +2863,16 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
         raw_lines = [ln.strip() for ln in req.script_text.strip().splitlines() if ln.strip()]
         stripped_lines, detected_speakers, detected_names = detect_speaker_labels(raw_lines)
         if detected_speakers:
+            # In the storyboard editor, each non-empty line is an explicit
+            # scene. Combining several short lines into 220-character chunks
+            # silently turned (for example) ten scenes into about five.
             chunks = stripped_lines
             speakers = detected_speakers
             speaker_names = detected_names or [""] * len(chunks)
+        elif len(raw_lines) > 1:
+            chunks = raw_lines
+            speakers = ["A"] * len(chunks)
+            speaker_names = [""] * len(chunks)
         else:
             chunks = chunk_text(req.script_text.strip(), max_chars=220)
             speakers = ["A"] * len(chunks)
