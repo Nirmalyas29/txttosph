@@ -4,6 +4,7 @@ import base64
 import hmac
 import gc
 import json
+import math
 import uuid
 import time
 import random
@@ -302,31 +303,6 @@ EMOTION_PROSODY = {
     "proud":     {"speed": 0.96, "pitch": -0.7, "gain":  1.5, "pause": 1.1},
 }
 
-# Distinct adult character vocal profiles (never high-pitched baby/chipmunk!)
-CHARACTER_VOICE_PROFILES = [
-    {"pitch_st":  0.0, "eq": ""},                                                    # Standard clear adult
-    {"pitch_st": -1.6, "eq": ",bass=g=4:f=140,treble=g=-2:f=4000"},                  # Deep warm baritone
-    {"pitch_st": -0.7, "eq": ",equalizer=f=1800:width_type=o:width=1.5:g=3"},        # Crisp resonant narrator
-    {"pitch_st": -2.4, "eq": ",bass=g=6:f=120,treble=g=-3:f=3500"},                  # Heavy authoritative / elder
-    {"pitch_st":  0.4, "eq": ",highpass=f=130,equalizer=f=2400:width_type=o:width=1.5:g=2.5"},  # Lighter energetic adult
-]
-FEMALE_CHARACTER_VOICE_PROFILES = [
-    {"pitch_st": 0.0, "eq": ""},
-    {"pitch_st": 0.3, "eq": ",highpass=f=130,equalizer=f=2600:width_type=o:width=1.4:g=1.5"},
-    {"pitch_st": -0.2, "eq": ",equalizer=f=1900:width_type=o:width=1.5:g=2"},
-]
-
-
-def character_voice_profile(gender: str, index: int) -> dict:
-    """Vary characters' timbre without lowering female voices into a mismatched register."""
-    if gender == "female":
-        profiles = FEMALE_CHARACTER_VOICE_PROFILES
-    elif gender == "male":
-        profiles = CHARACTER_VOICE_PROFILES
-    else:
-        profiles = [CHARACTER_VOICE_PROFILES[0]]
-    return profiles[index % len(profiles)]
-
 SPEAKER_B_PITCH_ST = -1.6
 DIALOGUE_BASE_PAUSE_MS = 450
 DIALOGUE_PREVIEW_LINES = 6
@@ -385,20 +361,11 @@ def voice_for_gender(target_lang: str, gender: str, fallback: str = "") -> str:
 
 def bodhan_style_for(emotion: str = "", tone_key: str = "") -> str:
     """Map scene intent to Bodhan Indic-Speak's documented style names."""
-    emotion_style = {
+    return {
         "happy": "happy", "excited": "happy", "laughing": "happy",
         "angry": "anger", "sad": "sad", "surprised": "surprise",
         "scared": "fear",
-    }.get((emotion or "").strip().lower())
-    if emotion_style:
-        return emotion_style
-    return {
-        "comedy": "happy",
-        "sales": "advertisements",
-        "motivational": "educational lecture",
-        "solo": "single person narration audiobook",
-        "devotional": "single person narration audiobook",
-    }.get((tone_key or "").strip().lower(), "")
+    }.get((emotion or "").strip().lower(), "")
 
 _LABEL_RE = re.compile(
     r"^\s*[\(\[]?([^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24}(?:\s[^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24})?)[\)\]]?\s*[:\uff1a]\s+(?=\S)"
@@ -457,14 +424,17 @@ def apply_prosody(
     intensity: int = 2,
     extra_pitch_st: float = 0.0,
     eq_filter: str = "",
+    preserve_pitch: bool = False,
 ) -> AudioSegment:
     """Shapes one spoken line (speed / natural pitch / timbre EQ / loudness) without baby/chipmunk artifacts."""
     prof = EMOTION_PROSODY.get(emotion, EMOTION_PROSODY["neutral"])
     k = {1: 0.6, 2: 1.0, 3: 1.3}.get(intensity, 1.0)
     speed = max(0.85, min(1.20, 1.0 + (prof["speed"] - 1.0) * k))
     # Never pitch above +0.8 semitones so adult voices never turn into baby/chipmunk voices
-    st = max(-3.2, min(0.8, prof["pitch"] * k + extra_pitch_st))
+    st = 0.0 if preserve_pitch else max(-3.2, min(0.8, prof["pitch"] * k + extra_pitch_st))
     gain = prof["gain"] * k
+    if preserve_pitch:
+        eq_filter = ""
     if abs(speed - 1.0) < 0.01 and abs(st) < 0.05 and not eq_filter:
         return seg.apply_gain(gain) if gain else seg
     in_path = os.path.join(OUTPUT_DIR, f"pros_{uuid.uuid4().hex[:8]}_in.wav")
@@ -2075,7 +2045,7 @@ def _generate_gemini_omni_clip(
         subprocess.run(
             [
                 "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_path,
-                "-t", f"{max(0.6, float(duration_sec)):.3f}",
+                "-t", f"{max(0.2, float(duration_sec)):.3f}",
                 "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=24,format=yuv420p,setpts=PTS-STARTPTS",
                 "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
                 "-threads", "1", "-movflags", "+faststart", output_path,
@@ -2106,14 +2076,12 @@ def build_reel_video(
     """
     Low-RAM Reel pipeline:
     1. Renders each scene with an eased, tone-matched camera move (sequentially).
-    2. Cross-fades scenes in small batches, then cross-fades the batches together, so every
-       scene boundary uses the same tone-matched transition (no black dips between batches).
+    2. Concatenates scene clips at hard cuts so adjacent scene footage never overlaps.
     3. Muxes the mastered audio and burns the animated Hinglish captions.
     """
-    fade = 0.55
     batch_size = 3
     temp_files = []
-    batch_paths, batch_durs = [], []
+    batch_paths = []
     stitched_video = os.path.join(OUTPUT_DIR, f"{job_id}_stitched.mp4")
     stitched_no_sub = os.path.join(OUTPUT_DIR, f"{job_id}_nosub.mp4")
 
@@ -2121,9 +2089,7 @@ def build_reel_video(
         total = len(image_paths)
         # Do not stretch every short shot to 1.6 seconds: that accumulated
         # per-scene expansion makes the video drift away from the narration.
-        durs = [max(float(d), 0.6) for d in durations]
-        counter = 0
-
+        durs = [max(float(d), 0.2) for d in durations]
         render_t0 = time.time()
         if job_id in JOBS:
             JOBS[job_id]["current"] = 0
@@ -2138,7 +2104,7 @@ def build_reel_video(
                 clips = []
                 for gi in idxs:
                     # Proper whole-frame animated scene (full-frame smooth camera motion across entire canvas)
-                    render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
+                    render_dur = durs[gi]
                     clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
                     use_omni = video_engine == "gemini_omni" and omni_client is not None
                     if use_omni:
@@ -2171,19 +2137,18 @@ def build_reel_video(
                         JOBS[job_id]["eta_seconds"] = int(round(remaining * max(avg_per_scene, 8 if video_engine == "ffmpeg" else 60) + 6))
 
                 batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
-                counter = _xfade_chain(clips, [durs[i] for i in idxs], transitions, counter, fade, batch_out)
+                _concat_fallback(clips, batch_out)
                 for cp in clips:
                     if os.path.exists(cp):
                         os.remove(cp)
                 batch_paths.append(batch_out)
-                batch_durs.append(_probe_clip_duration(batch_out, sum(durs[i] for i in idxs)))
                 temp_files.append(batch_out)
         finally:
             if omni_client is not None:
                 omni_client.close()
 
         temp_files.extend([stitched_video, stitched_no_sub])
-        _xfade_chain(batch_paths, batch_durs, transitions, counter, fade, stitched_video)
+        _concat_fallback(batch_paths, stitched_video)
 
         subprocess.run([
             "ffmpeg", "-y",
@@ -3092,6 +3057,11 @@ def process_storyboard_job(
 
         intro_ms = 800 if tone_key in ("comedy", "sales") else 1600
         outro_ms = 1500 if tone_key in ("comedy", "sales") else 2500
+        video_fps = 18
+        # Align the opening and ending as well as the individual scenes to the
+        # renderer's frame grid, so the first line and final audio end precisely.
+        intro_ms = int(round(math.ceil(intro_ms * video_fps / 1000.0) * 1000.0 / video_fps))
+        outro_ms = int(round(math.ceil(outro_ms * video_fps / 1000.0) * 1000.0 / video_fps))
 
         full_narration = AudioSegment.empty()
         base_pause_ms = preset["pause_ms"]
@@ -3110,6 +3080,8 @@ def process_storyboard_job(
                     continue
                 spoken_clean = clean_for_tts(raw_text) or raw_text
                 voice_name = str(sc.get("voice", "Amit")).strip() or "Amit"
+                is_auto_timed = bool(sc.get("auto_timing"))
+                scene_pause_ms = min(base_pause_ms, 220) if is_auto_timed else base_pause_ms
                 sc_emo = str(sc.get("emotion") or "").strip().lower()
                 try:
                     sc_int = max(1, min(3, int(sc.get("intensity") or 2)))
@@ -3131,7 +3103,12 @@ def process_storyboard_job(
                 os.remove(wav_path)
                 sc_pitch = float(sc.get("pitch_st") or 0.0)
                 sc_eq = str(sc.get("eq_filter") or "")
-                seg = level_voice(apply_prosody(seg, sc_emo, sc_int, extra_pitch_st=sc_pitch, eq_filter=sc_eq))
+                seg = level_voice(apply_prosody(
+                    seg, sc_emo, sc_int,
+                    extra_pitch_st=sc_pitch,
+                    eq_filter=sc_eq,
+                    preserve_pitch=is_auto_timed or sc.get("character_gender") in ("male", "female"),
+                ))
 
                 seg_ms = len(seg)
                 chunk_start_ms = intro_ms + len(full_narration)
@@ -3159,17 +3136,22 @@ def process_storyboard_job(
                     })
 
                 cue = str(sc.get("sfx_cue", "none")).strip().lower()
-                effective_pause_ms = base_pause_ms
+                effective_pause_ms = scene_pause_ms
                 if use_sfx and cue and cue != "none":
                     sfx_seg = get_or_generate_sfx(cue)
                     if sfx_seg is not None:
                         sfx_events.append((chunk_end_ms + 80, cue))
                         # Keep each effect inside the scene gap so it cannot cover
                         # the next line of dialogue.
-                        effective_pause_ms = max(base_pause_ms, min(2600, len(sfx_seg) + 180))
+                        if is_auto_timed:
+                            # Let an enabled effect finish before the next
+                            # character speaks; the video uses this exact gap.
+                            effective_pause_ms = max(scene_pause_ms, len(sfx_seg) + 180)
+                        else:
+                            effective_pause_ms = max(base_pause_ms, min(2600, len(sfx_seg) + 180))
 
                 target_dur_sec = sc.get("duration_sec")
-                if target_dur_sec:
+                if target_dur_sec and not is_auto_timed:
                     try:
                         extra_ms = int(float(target_dur_sec) * 1000) - seg_ms
                         if extra_ms > effective_pause_ms:
@@ -3178,6 +3160,13 @@ def process_storyboard_job(
                         pass
 
                 scene_audio = seg + AudioSegment.silent(duration=effective_pause_ms)
+                # Keep every narration boundary on the same 18 fps frame grid
+                # used by the video renderer. This prevents small per-scene
+                # rounding errors from accumulating into visible audio drift.
+                frame_count = math.ceil(len(scene_audio) * video_fps / 1000.0)
+                aligned_ms = math.ceil(frame_count * 1000.0 / video_fps)
+                if aligned_ms > len(scene_audio):
+                    scene_audio += AudioSegment.silent(duration=aligned_ms - len(scene_audio))
                 full_narration += scene_audio
                 chunk_sec = len(scene_audio) / 1000.0
 
@@ -3196,7 +3185,8 @@ def process_storyboard_job(
                     image_paths.append(img_path)
                     scene_durations.append(chunk_sec)
                     motion_prompts.append(
-                        f"Animate this scene while preserving its design. Visual direction: {sc.get('visual_prompt', '')}. "
+                        f"Animate this scene while preserving its design. Match the character's expressions and gestures to the {sc_emo} emotion. "
+                        f"Visual direction: {sc.get('visual_prompt', '')}. "
                         f"Story action: {raw_text}"
                     )
                     if enable_lipsync:
@@ -3570,8 +3560,8 @@ def overlay_lipsync_on_clip(base_clip: str, overlay_mov: str, out_clip: str, asp
 
 class AutoDraftScenesRequest(BaseModel):
     idea: str
-    num_scenes: int = 5
-    duration_sec: int = 45
+    num_scenes: int | None = None
+    duration_sec: int | None = None
     target_lang: str = "hi"
     reel_tone: str = "solo"
     visual_style: str = "2D Indian Cartoon"
@@ -3581,12 +3571,9 @@ class AutoDraftScenesRequest(BaseModel):
 
 def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesRequest):
     try:
-        if not GEMINI_API_KEY:
+        scene_keys = _get_gemini_image_keys() or ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
+        if not scene_keys:
             raise RuntimeError("GEMINI_API_KEY is not configured on the Render server")
-
-        num_scenes = max(2, min(15, int(req.num_scenes)))
-        total_dur = max(15, min(300, int(req.duration_sec)))
-        avg_dur = round(total_dur / num_scenes, 1)
 
         lang_name = LANG_NAMES.get(req.target_lang, req.target_lang)
         voices = LANG_VOICES.get(req.target_lang, ["Amit", "Kavya"])
@@ -3600,6 +3587,33 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
         preset = TONE_PRESETS[tone_key]
         use_sfx = bool(req.enable_sfx) and (not mytho) and preset.get("default_sfx_allowed", True)
 
+        intro_sec = 0.8 if tone_key in ("comedy", "sales") else 1.6
+        outro_sec = 1.5 if tone_key in ("comedy", "sales") else 2.5
+        requested_scenes = req.num_scenes
+        requested_duration = req.duration_sec
+        if requested_scenes is None and requested_duration is not None:
+            available = max(10.0, float(requested_duration) - intro_sec - outro_sec)
+            num_scenes = max(2, min(15, int(round(available / 5.0))))
+        elif requested_scenes is None:
+            idea_words = len(re.findall(r"\w+", req.idea, flags=re.UNICODE))
+            num_scenes = max(3, min(12, 3 + max(0, idea_words - 8) // 18))
+        else:
+            num_scenes = max(2, min(15, int(requested_scenes)))
+
+        if requested_duration is None:
+            total_dur = int(round(num_scenes * 5.0 + intro_sec + outro_sec))
+        else:
+            total_dur = int(requested_duration)
+        total_dur = max(15, min(300, total_dur))
+        avg_dur = round(max(1.0, total_dur - intro_sec - outro_sec) / num_scenes, 1)
+        pause_budget = 0.22 * max(0, num_scenes - 1)
+        speech_budget_sec = max(float(num_scenes), total_dur - intro_sec - outro_sec - pause_budget)
+        target_words_per_scene = max(3, int(round(speech_budget_sec * 2.35 / num_scenes)))
+        min_words_per_scene = max(2, int(round(target_words_per_scene * 0.78)))
+        max_words_per_scene = max(min_words_per_scene + 1, int(round(target_words_per_scene * 1.22)))
+        JOBS[job_id]["planned_scene_count"] = num_scenes
+        JOBS[job_id]["target_duration_sec"] = total_dur
+
         real_sfx = available_real_sfx()
         sfx_list = list(real_sfx.keys()) if real_sfx else [c for c in VALID_SFX_CUES if c not in ("none", "laugh")]
 
@@ -3612,7 +3626,8 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             f"USER INSTRUCTIONS / STORY BRIEF:\n{req.idea.strip()}\n\n"
             f"PRODUCTION SPECS:\n"
             f"- Exact number of scenes: {num_scenes}\n"
-            f"- Total target duration: {total_dur} seconds (~{avg_dur}s per scene)\n"
+            f"- Target final reel duration including intro/outro: about {total_dur} seconds (~{avg_dur}s per scene).\n"
+            f"- Spoken dialogue budget: about {min_words_per_scene}-{max_words_per_scene} whitespace-separated words per scene, approximately {target_words_per_scene} on average. Keep each spoken line close to this budget so the complete reel fits the target.\n"
             f"- Language: natural spoken {lang_name} ({lang_name} script)\n"
             f"- Available narrator voices for {lang_name}: {json.dumps(voices)}\n"
             f"- Voice gender mapping: {json.dumps(voice_gender_options)}. Match every explicitly male/female character to a voice of that gender.\n"
@@ -3631,53 +3646,145 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             f"3. Each object MUST have these exact keys:\n"
             f'   - "text": Brief [visual action] followed by spoken {lang_name} dialogue wrapped in double quotes \"...\".\n'
             f'   - "caption": The spoken dialogue ONLY in casual Romanized/Hinglish English letters (no quotes, no action).\n'
-            f'   - "duration_sec": Number (seconds for this scene, summing to ~{total_dur}).\n'
+            f'   - "duration_sec": Estimate the actual spoken-line duration only; do not add silent filler to reach the target.\n'
             f'   - "character": Short character name speaking in this scene (e.g. "Rahul", "Inspector", "Priya", "Narrator").\n'
             f'   - "character_gender": "male", "female", "nonbinary", or "unknown"; infer from the story brief and character, otherwise use "unknown".\n'
             f'   - "voice": One of {json.dumps(voices)} matching character_gender whenever it is male or female.\n'
             f'   - "emotion": One of {json.dumps(EMOTIONS)}.\n'
             f'   - "intensity": Integer 1, 2, or 3.\n'
             f'   - "sfx_cue": One of {json.dumps(["none"] + sfx_list)} (use "none" on most scenes, only where a moment truly lands).\n'
-            f'   - "visual_prompt": English 2D flat-vector Indian cartoon illustration prompt (20-35 words, NO text/letters, NO 3D, NO photorealism).'
+            f'   - "visual_prompt": Concise English 2D flat-vector Indian cartoon illustration prompt (12-18 words, NO text/letters, NO 3D, NO photorealism).\n'
+            f"4. Keep dialogue within the stated word budget. Every scene advances the story in order; do not repeat a previous scene. Characters speak only their own dialogue; never put two characters' lines in the same scene."
         )
 
         headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
-        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"maxOutputTokens": 8192, "responseMimeType": "application/json"},
+        }
 
         raw_scenes = None
+        partial_scenes = []
         last_error = "No Gemini models responded"
+        exhausted_scene_keys = set()
+        model_key_pairs = [(api_key, model) for api_key in scene_keys for model in GEMINI_MODELS]
+
+        def request_scene_array(active_prompt: str, api_key: str, model: str):
+            request_payload = {
+                "contents": [{"parts": [{"text": active_prompt}]}],
+                "generationConfig": {"maxOutputTokens": 8192, "responseMimeType": "application/json"},
+            }
+            request_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
+            response = client.post(request_url, headers={**headers, "x-goog-api-key": api_key}, json=request_payload)
+            if response.status_code != 200:
+                return None, response
+            data = response.json()
+            candidates = data.get("candidates") or []
+            parts = candidates[0].get("content", {}).get("parts") or [] if candidates else []
+            output_text = "".join(str(part.get("text", "")) for part in parts).strip()
+            output_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", output_text, flags=re.MULTILINE).strip()
+            parsed_output = json.loads(output_text)
+            if not isinstance(parsed_output, list):
+                return None, response
+            valid_scenes = [
+                scene for scene in parsed_output
+                if isinstance(scene, dict) and str(scene.get("text", "")).strip()
+            ]
+            return valid_scenes, response
+
         with httpx.Client(timeout=60.0) as client:
-            for model in GEMINI_MODELS:
+            for api_key, model in model_key_pairs:
+                if api_key in exhausted_scene_keys:
+                    continue
                 try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
-                    res = client.post(url, headers=headers, json=payload)
-                    if res.status_code == 200:
-                        data = res.json()
-                        candidates = data.get("candidates") or []
-                        if candidates:
-                            parts = candidates[0].get("content", {}).get("parts") or []
-                            txt = "".join(str(p.get("text", "")) for p in parts).strip()
-                            txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.MULTILINE).strip()
-                            parsed = json.loads(txt)
-                            if isinstance(parsed, list) and len(parsed) > 0:
-                                raw_scenes = parsed[:num_scenes]
-                                break
-                        last_error = f"{model}: invalid JSON array"
+                    generated, res = request_scene_array(prompt, api_key, model)
+                    if res.status_code in (401, 403, 429):
+                        exhausted_scene_keys.add(api_key)
+                    if generated is not None:
+                        if len(generated) >= num_scenes:
+                            raw_scenes = generated[:num_scenes]
+                            break
+                        if len(generated) > len(partial_scenes):
+                            partial_scenes = generated
+                        last_error = f"{model}: returned {len(generated)} of {num_scenes} scenes"
                     else:
                         last_error = f"{model}: HTTP {res.status_code} {res.text[:160]}"
                 except Exception as e:
                     last_error = f"{model}: {str(e)[:160]}"
-                    continue
 
-            if not raw_scenes:
-                raise RuntimeError(f"Auto-draft failed ({last_error})")
+            # Some Gemini responses end with a valid short array. Ask for only the
+            # missing scenes, carrying the existing outline forward, until the
+            # requested count is reached or generation genuinely fails.
+            if raw_scenes is None and partial_scenes:
+                raw_scenes = partial_scenes[:num_scenes]
+                for fill_pass in range(3):
+                    missing = num_scenes - len(raw_scenes)
+                    if missing <= 0:
+                        break
+                    existing_outline = [
+                        {"character": item.get("character", ""), "character_gender": item.get("character_gender", "unknown"), "text": item.get("text", "")}
+                        for item in raw_scenes
+                    ]
+                    continuation_prompt = (
+                        f"Continue this {lang_name} story brief: {req.idea.strip()}\n"
+                        f"Tone: {preset['voice_tone']}. Continue after these existing scenes; do not repeat their actions or dialogue:\n"
+                        f"{json.dumps(existing_outline, ensure_ascii=False)}\n"
+                        f"Generate exactly {missing} NEW consecutive scenes, numbered conceptually from {len(raw_scenes) + 1}. "
+                        f"Return only a JSON array of {missing} objects. Each object must have keys: "
+                        f"text (brief action plus one character's spoken {lang_name} dialogue in quotes, about {min_words_per_scene}-{max_words_per_scene} words), "
+                        f"caption (dialogue only in Romanized letters), duration_sec (spoken duration estimate, around {avg_dur}), "
+                        f"character, character_gender (male/female/nonbinary/unknown), voice (one of {json.dumps(voices)} matching gender), "
+                        f"emotion (one of {json.dumps(EMOTIONS)}), intensity (1-3), sfx_cue (one of {json.dumps(['none'] + sfx_list)}), "
+                        f"visual_prompt (12-18 English words, 2D Indian cartoon, no text). Keep the story sequential; do not reuse a prior scene."
+                    )
+                    best_addition = []
+                    for api_key, model in model_key_pairs:
+                        if api_key in exhausted_scene_keys:
+                            continue
+                        try:
+                            generated, res = request_scene_array(continuation_prompt, api_key, model)
+                            if res.status_code in (401, 403, 429):
+                                exhausted_scene_keys.add(api_key)
+                            if generated is not None:
+                                if len(generated) >= missing:
+                                    raw_scenes.extend(generated[:missing])
+                                    break
+                                if len(generated) > len(best_addition):
+                                    best_addition = generated
+                            else:
+                                last_error = f"{model}: HTTP {res.status_code} {res.text[:160]}"
+                        except Exception as e:
+                            last_error = f"{model}: {str(e)[:160]}"
+                    else:
+                        if best_addition:
+                            raw_scenes.extend(best_addition[:missing])
+                        else:
+                            break
+
+            if not raw_scenes or len(raw_scenes) != num_scenes:
+                actual_count = len(raw_scenes or [])
+                raise RuntimeError(
+                    f"Auto-draft could only create {actual_count} of {num_scenes} scenes after continuation attempts ({last_error})"
+                )
 
             JOBS[job_id]["status"] = "processing"
-            JOBS[job_id]["total"] = len(raw_scenes)
+            JOBS[job_id]["total"] = num_scenes
             scenes = []
             script_lines = []
-            # Track distinct characters sharing a base voice for consistent timbre.
-            voice_char_profile = {}
+            # Keep the same native voice assigned to a character across all scenes.
+            character_cast = {}
+            gender_votes = {}
+            for draft_item in raw_scenes:
+                if not isinstance(draft_item, dict):
+                    continue
+                draft_name = str(draft_item.get("character", "")).strip().casefold()
+                draft_gender = str(draft_item.get("character_gender", "unknown")).strip().lower()
+                if draft_name and draft_gender in ("male", "female"):
+                    gender_votes.setdefault(draft_name, []).append(draft_gender)
+            character_genders = {
+                name: max(("male", "female"), key=lambda g: (votes.count(g), -votes.index(g)))
+                for name, votes in gender_votes.items()
+            }
 
             for idx, item in enumerate(raw_scenes):
                 JOBS[job_id]["current"] = idx + 1
@@ -3688,14 +3795,32 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                     continue
                 script_lines.append(txt)
 
+                char_name = str(item.get("character", "")).strip() or f"Char_{idx + 1}"
+                char_key = char_name.casefold()
                 sc_voice = str(item.get("voice", voices[0])).strip()
                 if sc_voice not in voices:
                     sc_voice = voices[0]
                 sc_gender = str(item.get("character_gender", "unknown")).strip().lower()
                 if sc_gender not in ("male", "female", "nonbinary", "unknown"):
                     sc_gender = "unknown"
-                if sc_gender in ("male", "female"):
-                    sc_voice = voice_for_gender(req.target_lang, sc_gender, sc_voice)
+                sc_gender = character_genders.get(char_key, sc_gender)
+                if char_key in character_cast:
+                    cast_entry = character_cast[char_key]
+                    # A later scene can clarify a character that the model
+                    # initially marked unknown. Upgrade that cast entry and
+                    # correct its voice instead of freezing the first guess.
+                    if cast_entry["gender"] == "unknown" and sc_gender in ("male", "female"):
+                        cast_entry = {
+                            "voice": voice_for_gender(req.target_lang, sc_gender, sc_voice),
+                            "gender": sc_gender,
+                        }
+                        character_cast[char_key] = cast_entry
+                    sc_voice = cast_entry["voice"]
+                    sc_gender = cast_entry["gender"]
+                else:
+                    if sc_gender in ("male", "female"):
+                        sc_voice = voice_for_gender(req.target_lang, sc_gender, sc_voice)
+                    character_cast[char_key] = {"voice": sc_voice, "gender": sc_gender}
 
                 sc_emo = str(item.get("emotion", "neutral")).strip().lower()
                 if sc_emo not in EMOTIONS:
@@ -3706,10 +3831,9 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 except Exception:
                     sc_int = 2
 
-                try:
-                    sc_dur = max(2.0, min(30.0, float(item.get("duration_sec", avg_dur))))
-                except Exception:
-                    sc_dur = avg_dur
+                spoken_estimate = extract_quoted_dialogues(txt) or clean_for_tts(txt)
+                spoken_word_count = len(re.findall(r"\S+", spoken_estimate))
+                sc_dur = max(0.8, min(30.0, spoken_word_count / 2.35 + 0.22))
 
                 sc_sfx = str(item.get("sfx_cue", "none")).strip().lower()
                 if not use_sfx or sc_sfx not in sfx_list:
@@ -3722,6 +3846,10 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 vprompt = str(item.get("visual_prompt", "")).strip()
                 if not vprompt:
                     vprompt = f"Expressive 2D Indian cartoon animatic scene, {preset['visual_direction']}"
+                if sc_gender in ("male", "female"):
+                    vprompt = f"{vprompt}, {sc_gender} character {char_name}, facial expression and gestures showing {sc_emo}"
+                else:
+                    vprompt = f"{vprompt}, character expression and gestures showing {sc_emo}"
                 if "2D" not in vprompt and "cartoon" not in vprompt.lower():
                     vprompt = f"{vprompt}, {CARTOON_BASE_STYLE}"
 
@@ -3739,13 +3867,6 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                         image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
                         print(f"[AUTO_DRAFT_IMG] Reused verified prior scene image for scene {idx + 1} after error: {img_err}")
 
-                char_name = str(item.get("character", "")).strip() or f"Char_{idx + 1}"
-                char_key = (sc_voice, char_name.lower())
-                if char_key not in voice_char_profile:
-                    used_for_voice = sum(1 for (v, _) in voice_char_profile if v == sc_voice)
-                    voice_char_profile[char_key] = character_voice_profile(sc_gender, used_for_voice)
-                prof_v = voice_char_profile[char_key]
-
                 scenes.append({
                     "id": f"sc_{idx + 1}",
                     "text": txt,
@@ -3754,10 +3875,11 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                     "voice": sc_voice,
                     "character": char_name,
                     "character_gender": sc_gender,
-                    "pitch_st": prof_v["pitch_st"],
-                    "eq_filter": prof_v["eq"],
+                    "pitch_st": 0.0,
+                    "eq_filter": "",
                     "emotion": sc_emo,
                     "intensity": sc_int,
+                    "auto_timing": True,
                     "sfx_cue": sc_sfx,
                     "visual_prompt": vprompt,
                     "image_file": img_filename if image_ok else "",
@@ -3767,6 +3889,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
         DRAFTS[draft_id] = {
             "draft_id": draft_id,
             "aspect_ratio": req.aspect_ratio,
+            "planned_duration_sec": total_dur,
             "scenes": scenes,
         }
         JOBS[job_id]["draft_id"] = draft_id
@@ -3799,7 +3922,7 @@ def auto_draft_scenes(
     JOBS[job_id] = {
         "status": "queued",
         "current": 0,
-        "total": max(2, min(15, int(req.num_scenes))),
+        "total": max(2, min(15, int(req.num_scenes))) if req.num_scenes is not None else 0,
         "draft_id": draft_id,
         "scenes": [],
     }
