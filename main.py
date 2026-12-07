@@ -565,10 +565,12 @@ def level_sfx(seg: AudioSegment, target_dbfs: float) -> AudioSegment:
 def health_check():
     cf_acc, cf_tok = _get_cf_credentials()
     cf_ready = bool(cf_acc and cf_tok)
+    gemini_ready = bool(GEMINI_API_KEY)
     return {
         "status": "ok",
         "service": "Indic Book-to-AudioStory & Animated Reel Backend",
-        "image_provider": "cloudflare" if cf_ready else "unconfigured",
+        "image_provider": "gemini" if gemini_ready else ("cloudflare" if cf_ready else "unconfigured"),
+        "gemini_key_set": gemini_ready,
         "cf_account_set": bool(cf_acc),
         "cf_token_set": bool(cf_tok),
     }
@@ -576,27 +578,34 @@ def health_check():
 
 @app.get("/api/test-image")
 def test_image_provider():
-    """Quick diagnostic endpoint to verify Cloudflare Workers AI credentials and permissions."""
+    """Quick diagnostic endpoint to verify Gemini (primary) and Cloudflare (backup) image generation."""
     cf_acc, cf_tok = _get_cf_credentials()
-    if not cf_acc or not cf_tok:
-        cf_env_names = sorted([k for k in os.environ.keys() if "CF" in k.upper() or "CLOUDFLARE" in k.upper()])
+    if not GEMINI_API_KEY and not (cf_acc and cf_tok):
         return {
             "ok": False,
-            "error": "Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment",
+            "error": "Missing GEMINI_API_KEY on Render Environment",
+            "gemini_key_set": bool(GEMINI_API_KEY),
             "cf_account_set": bool(cf_acc),
             "cf_token_set": bool(cf_tok),
-            "detected_cf_env_vars": cf_env_names,
         }
-    test_path = os.path.join(OUTPUT_DIR, f"test_cf_{uuid.uuid4().hex[:6]}.jpg")
+    test_path = os.path.join(OUTPUT_DIR, f"test_img_{uuid.uuid4().hex[:6]}.jpg")
     try:
-        with httpx.Client(timeout=45.0) as client:
-            ok = generate_cloudflare_image(client, "Cute 2D Indian cartoon sunrise over temple", test_path, "1:1")
+        with httpx.Client(timeout=60.0) as client:
+            generate_scene_image(client, "Cute 2D Indian cartoon sunrise over temple", test_path, "1:1")
         size = os.path.getsize(test_path) if os.path.exists(test_path) else 0
         if os.path.exists(test_path):
             os.remove(test_path)
-        return {"ok": ok and size > 2000, "provider": "cloudflare", "bytes": size}
+        return {
+            "ok": size > 2000,
+            "provider": "gemini" if GEMINI_API_KEY else "cloudflare",
+            "bytes": size,
+        }
     except Exception as e:
-        return {"ok": False, "provider": "cloudflare", "error": str(e)}
+        return {
+            "ok": False,
+            "provider": "gemini" if GEMINI_API_KEY else "cloudflare",
+            "error": str(e),
+        }
 
 
 @app.get("/api/presets")
@@ -1246,9 +1255,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             )
 
 
+_GEMINI_IMG_LAST_CALL = 0.0
+_GEMINI_IMG_MIN_INTERVAL = 1.0
+
+GEMINI_IMAGE_MODELS = (
+    "gemini-2.5-flash-image",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-lite-image",
+)
+
 _CF_LAST_CALL = 0.0
 _CF_MIN_INTERVAL = 1.0
-
 
 CF_IMAGE_MODELS = (
     "@cf/black-forest-labs/flux-1-schnell",
@@ -1258,16 +1275,113 @@ CF_IMAGE_MODELS = (
 
 
 def _sanitize_image_prompt(prompt: str, aspect_ratio: str = "9:16") -> str:
-    """Keeps prompts clean ASCII, deduplicates base style, and fits Cloudflare Workers AI token limits."""
+    """Keeps prompts clean ASCII, deduplicates base style, and fits image model token limits."""
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     ascii_only = re.sub(r"[^\x20-\x7E]", " ", str(prompt or ""))
-    # Avoid duplicating CARTOON_BASE_STYLE if already appended upstream
     if CARTOON_BASE_STYLE in ascii_only:
         base = ascii_only.replace(CARTOON_BASE_STYLE, " ").strip(" ,.")
         combined = f"{base}, {CARTOON_BASE_STYLE}, {ar['prompt']}"
     else:
         combined = f"{ascii_only}, {CARTOON_BASE_STYLE}, {ar['prompt']}"
     return re.sub(r"\s+", " ", combined).strip()[:850]
+
+
+def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Primary 2D cartoon frame generator via Google Gemini API (GEMINI_API_KEY) for full-frame animation."""
+    global _GEMINI_IMG_LAST_CALL
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
+
+    valid_ar = aspect_ratio if aspect_ratio in ("1:1", "9:16", "16:9", "3:4", "4:3") else "9:16"
+    clean_prompt = _sanitize_image_prompt(prompt, valid_ar)
+    safe_fallback_prompt = _sanitize_image_prompt(
+        "Expressive 2D Indian cartoon characters in a vivid dramatic story scene, clean colorful background",
+        valid_ar,
+    )
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
+    last_err = None
+    backoff = [2.0, 5.0, 10.0]
+
+    for model_slug in GEMINI_IMAGE_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_slug}:generateContent"
+        active_prompt = clean_prompt
+        for attempt in range(3):
+            elapsed = time.time() - _GEMINI_IMG_LAST_CALL
+            if elapsed < _GEMINI_IMG_MIN_INTERVAL:
+                time.sleep(_GEMINI_IMG_MIN_INTERVAL - elapsed)
+
+            payload = {
+                "contents": [{
+                    "parts": [{
+                        "text": f"Generate a single clean 2D cartoon illustration frame with no text or speech bubbles: {active_prompt}"
+                    }]
+                }],
+                "generationConfig": {
+                    "responseModalities": ["IMAGE"],
+                    "imageConfig": {
+                        "aspectRatio": valid_ar,
+                    },
+                },
+            }
+            try:
+                _GEMINI_IMG_LAST_CALL = time.time()
+                res = client.post(url, headers=headers, json=payload, timeout=90.0)
+                if res.status_code in (429, 500, 502, 503, 504):
+                    last_err = RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
+                    if attempt < 2:
+                        time.sleep(backoff[min(attempt, len(backoff) - 1)])
+                        continue
+                    break
+
+                if res.status_code == 404:
+                    last_err = RuntimeError(f"Gemini ({model_slug}) not available (HTTP 404)")
+                    break
+
+                if res.status_code >= 400:
+                    last_err = RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: {res.text[:240]}")
+                    if res.status_code == 400 and active_prompt != safe_fallback_prompt:
+                        active_prompt = safe_fallback_prompt
+                        continue
+                    break
+
+                data = res.json()
+                candidates = data.get("candidates") or []
+                img_bytes = b""
+                for cand in candidates:
+                    parts = (cand.get("content") or {}).get("parts") or []
+                    for part in parts:
+                        inline = part.get("inlineData") or part.get("inline_data") or {}
+                        b64_data = inline.get("data") or ""
+                        if b64_data:
+                            img_bytes = base64.b64decode(b64_data)
+                            break
+                    if img_bytes:
+                        break
+
+                if len(img_bytes) > 2000:
+                    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+                    with open(output_path, "wb") as f:
+                        f.write(img_bytes)
+                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                        print(f"[GEMINI_IMAGE] Saved {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
+                        return True
+
+                finish_reason = (candidates[0].get("finishReason") if candidates else "NO_CANDIDATES")
+                last_err = RuntimeError(f"Gemini ({model_slug}) returned no image bytes (finishReason={finish_reason})")
+                if str(finish_reason).upper() in ("SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT") and active_prompt != safe_fallback_prompt:
+                    active_prompt = safe_fallback_prompt
+                    continue
+            except Exception as e:
+                last_err = e
+                print(f"[GEMINI_IMAGE] {model_slug} attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                continue
+
+    raise last_err or RuntimeError("Gemini image generation failed with empty output")
 
 
 def _extract_cf_image_bytes(res: httpx.Response, model_slug: str) -> bytes:
@@ -1292,105 +1406,76 @@ def _extract_cf_image_bytes(res: httpx.Response, model_slug: str) -> bytes:
 
 
 def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Generates a 2D cartoon frame via Cloudflare Workers AI (primary image engine for Antigravity animation)."""
+    """Optional backup 2D cartoon frame generator via Cloudflare Workers AI."""
     global _CF_LAST_CALL
     cf_acc, cf_tok = _get_cf_credentials()
     if not (cf_acc and cf_tok):
-        cf_env_names = sorted([k for k in os.environ.keys() if "CF" in k.upper() or "CLOUDFLARE" in k.upper()])
-        raise RuntimeError(
-            f"Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment (cf_account_set={bool(cf_acc)}, cf_token_set={bool(cf_tok)}, detected_vars={cf_env_names})"
-        )
+        raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN")
 
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)
-    safe_fallback_prompt = _sanitize_image_prompt(
-        "Expressive 2D Indian cartoon characters in a vivid dramatic story scene, clean colorful background",
-        aspect_ratio,
-    )
     headers = {
         "Authorization": f"Bearer {cf_tok}",
         "Content-Type": "application/json",
     }
     last_err = None
-    backoff = [2.5, 6.0, 12.0]
-
     for model_slug in CF_IMAGE_MODELS:
         url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/{model_slug}"
-        active_prompt = clean_prompt
-        for attempt in range(3):
+        payload = (
+            {"prompt": clean_prompt, "num_steps": 4}
+            if "flux-1-schnell" in model_slug
+            else {"prompt": clean_prompt, "num_steps": 8, "width": ar["w"], "height": ar["h"]}
+        )
+        try:
             elapsed = time.time() - _CF_LAST_CALL
             if elapsed < _CF_MIN_INTERVAL:
                 time.sleep(_CF_MIN_INTERVAL - elapsed)
-
-            if "flux-1-schnell" in model_slug:
-                payload = {"prompt": active_prompt, "num_steps": 4}
-            else:
-                payload = {
-                    "prompt": active_prompt,
-                    "num_steps": 8 if "lightning" in model_slug else 20,
-                    "width": ar["w"],
-                    "height": ar["h"],
-                }
-
-            try:
-                _CF_LAST_CALL = time.time()
-                res = client.post(url, headers=headers, json=payload, timeout=90.0)
-                if res.status_code in (429, 500, 502, 503, 504):
-                    last_err = RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
-                    if attempt < 2:
-                        time.sleep(backoff[min(attempt, len(backoff) - 1)])
-                        continue
-                    break
-
-                if res.status_code >= 400:
-                    try:
-                        err_json = res.json()
-                        err_detail = str(err_json.get("errors") or err_json)
-                    except Exception:
-                        err_detail = res.text[:250]
-                    last_err = RuntimeError(f"Cloudflare ({model_slug}) HTTP {res.status_code}: {err_detail}")
-                    # If prompt triggered safety/validation filter on HTTP 400, retry immediately with safe_fallback_prompt
-                    if res.status_code == 400 and active_prompt != safe_fallback_prompt:
-                        print(f"[CF_IMAGE] Retrying {model_slug} with sanitized safe prompt after HTTP 400")
-                        active_prompt = safe_fallback_prompt
-                        continue
-                    break
-
-                img_bytes = _extract_cf_image_bytes(res, model_slug)
-                if len(img_bytes) > 2000:
-                    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                    with open(output_path, "wb") as f:
-                        f.write(img_bytes)
-                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                        print(f"[CF_IMAGE] Saved {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
-                        return True
-                last_err = RuntimeError(f"Cloudflare ({model_slug}) image too small ({len(img_bytes)} bytes)")
-            except Exception as e:
-                last_err = e
-                print(f"[CF_IMAGE] {model_slug} attempt {attempt + 1} failed: {e}")
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                continue
-
-    raise last_err or RuntimeError("Cloudflare image generation failed with empty output")
+            _CF_LAST_CALL = time.time()
+            res = client.post(url, headers=headers, json=payload, timeout=90.0)
+            res.raise_for_status()
+            img_bytes = _extract_cf_image_bytes(res, model_slug)
+            if len(img_bytes) > 2000:
+                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+                with open(output_path, "wb") as f:
+                    f.write(img_bytes)
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return True
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or RuntimeError("Cloudflare backup image generation failed")
 
 
 def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
-    """Primary scene image generator powered by Cloudflare Workers AI."""
+    """Primary scene image generator powered by GEMINI_API_KEY (with optional Cloudflare fallback if configured)."""
+    gemini_err = None
+    if GEMINI_API_KEY:
+        try:
+            if generate_gemini_image(client, prompt, output_path, aspect_ratio):
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return
+                raise RuntimeError(f"Gemini succeeded but file missing or empty: {output_path}")
+        except Exception as e:
+            gemini_err = e
+            print(f"[IMAGE_GEN] Gemini image failed for {os.path.basename(output_path)}: {e}")
+
     cf_acc, cf_tok = _get_cf_credentials()
-    if not (cf_acc and cf_tok):
-        cf_env_names = sorted([k for k in os.environ.keys() if "CF" in k.upper() or "CLOUDFLARE" in k.upper()])
-        raise RuntimeError(
-            f"Missing CF_ACCOUNT_ID or CF_API_TOKEN on Render Environment (cf_account_set={bool(cf_acc)}, cf_token_set={bool(cf_tok)}, detected_vars={cf_env_names})"
-        )
-    if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
-        if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-            return
-        raise RuntimeError(f"Cloudflare succeeded but file missing or empty: {output_path}")
-    raise RuntimeError("Cloudflare image generation returned False")
+    if cf_acc and cf_tok:
+        try:
+            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return
+        except Exception as cf_e:
+            if gemini_err:
+                raise RuntimeError(f"Gemini image failed ({gemini_err}); Cloudflare backup failed ({cf_e})")
+            raise cf_e
+
+    if gemini_err:
+        raise gemini_err
+    raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
 
 
-# Backward-compatible alias so any legacy call routes straight to Cloudflare Workers AI
+# Backward-compatible alias so every draft/storyboard/reel route uses Gemini primary image generation
 generate_pollinations_image = generate_scene_image
 
 
@@ -1542,27 +1627,11 @@ def build_reel_video(
             idxs = list(range(b_start, min(b_start + batch_size, total)))
             clips = []
             for gi in idxs:
+                # Proper whole-frame animated scene (full-frame smooth camera motion across entire canvas)
                 render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
                 clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
                 render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
                 temp_files.append(clip_path)
-
-                # Apply Antigravity 2D lip-sync character animation overlay if enabled for this scene
-                ls = lipsync_meta[gi] if (lipsync_meta and gi < len(lipsync_meta)) else None
-                if ls and isinstance(ls, dict) and ls.get("rms"):
-                    ov_mov = os.path.join(OUTPUT_DIR, f"{job_id}_ls_{gi}.mov")
-                    ov_clip = os.path.join(OUTPUT_DIR, f"{job_id}_kbls_{gi}.mp4")
-                    temp_files.extend([ov_mov, ov_clip])
-                    if render_lipsync_overlay_mov(
-                        rms_env=ls["rms"],
-                        emotion=ls.get("emotion", "neutral"),
-                        speaker_name=ls.get("voice", "A"),
-                        out_mov=ov_mov,
-                        fps=12,
-                        size=190,
-                    ) and overlay_lipsync_on_clip(clip_path, ov_mov, ov_clip, aspect_ratio):
-                        clip_path = ov_clip
-
                 clips.append(clip_path)
                 if job_id in JOBS:
                     done_count = gi + 1
