@@ -41,6 +41,51 @@ def _clean_env(*names: str, default: str = "") -> str:
     return default
 
 
+def _env_key_list(*names: str, numbered_prefixes: tuple[str, ...] = ()) -> list[str]:
+    """Read one or more secrets from comma/semicolon/newline lists and numbered env vars."""
+    values = []
+    seen = set()
+    for name in names:
+        raw = os.getenv(name, "")
+        for value in re.split(r"[,;\r\n]+", raw):
+            cleaned = value.strip().strip('"').strip("'")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                values.append(cleaned)
+    for prefix in numbered_prefixes:
+        for index in range(1, 21):
+            cleaned = (os.getenv(f"{prefix}_{index}") or "").strip().strip('"').strip("'")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                values.append(cleaned)
+    return values
+
+
+def _get_gemini_image_keys() -> list[str]:
+    return _env_key_list("GEMINI_API_KEYS", "GEMINI_API_KEY", numbered_prefixes=("GEMINI_API_KEY",))
+
+
+def _get_cf_tokens() -> list[str]:
+    return _env_key_list(
+        "CF_API_TOKENS", "CLOUDFLARE_API_TOKENS", "CF_API_TOKEN", "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_WORKERS_AI_TOKEN", "CF_WORKERS_AI_TOKEN", "CLOUDFLARE_AI_TOKEN",
+        "CF_AI_TOKEN", "CLOUDFLARE_TOKEN", "CF_TOKEN",
+        numbered_prefixes=("CF_API_TOKEN",),
+    )
+
+
+def _get_hf_tokens() -> list[str]:
+    return _env_key_list(
+        "HF_TOKENS", "HF_TOKEN", "HUGGINGFACE_TOKEN", "HUGGINGFACE_API_KEY",
+        "HUGGINGFACE_API_TOKEN", "HUGGINGFACEHUB_API_TOKEN",
+        numbered_prefixes=("HF_TOKEN",),
+    )
+
+
+def _get_pollinations_keys() -> list[str]:
+    return _env_key_list("POLLINATIONS_API_KEYS", "POLLINATIONS_API_KEY", numbered_prefixes=("POLLINATIONS_API_KEY",))
+
+
 def _load_dotenv_files():
     """Loads any .env / .env.local file if present so Render Secret Files or local .env work automatically."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -81,16 +126,10 @@ def _get_cf_credentials() -> tuple[str, str]:
         "CF_ACC_ID",
         "ACCOUNT_ID",
     )
-    tok = _clean_env(
-        "CF_API_TOKEN",
-        "CLOUDFLARE_API_TOKEN",
-        "CLOUDFLARE_WORKERS_AI_TOKEN",
-        "CF_WORKERS_AI_TOKEN",
-        "CLOUDFLARE_AI_TOKEN",
-        "CF_AI_TOKEN",
-        "CLOUDFLARE_TOKEN",
-        "CF_TOKEN",
-    )
+    # A plural list is supported for image generation; return its first item for
+    # older code paths that still expect one Cloudflare token.
+    tokens = _get_cf_tokens()
+    tok = tokens[0] if tokens else ""
     return acc, tok
 
 
@@ -576,10 +615,14 @@ def level_sfx(seg: AudioSegment, target_dbfs: float) -> AudioSegment:
 @app.get("/")
 def health_check():
     cf_acc, cf_tok = _get_cf_credentials()
-    cf_ready = bool(cf_acc and cf_tok)
-    gemini_ready = bool(GEMINI_API_KEY)
-    hf_ready = bool(_get_hf_token())
-    poll_ready = bool(POLLINATIONS_API_KEY)
+    cf_tokens = _get_cf_tokens()
+    gemini_keys = _get_gemini_image_keys()
+    hf_tokens = _get_hf_tokens()
+    poll_keys = _get_pollinations_keys()
+    cf_ready = bool(cf_acc and cf_tokens)
+    gemini_ready = bool(gemini_keys)
+    hf_ready = bool(hf_tokens)
+    poll_ready = bool(poll_keys)
     primary = (
         "cloudflare" if cf_ready
         else ("gemini" if gemini_ready else ("huggingface" if hf_ready else ("pollinations" if poll_ready else "unconfigured")))
@@ -594,6 +637,12 @@ def health_check():
         "gemini_key_set": gemini_ready,
         "hf_key_set": hf_ready,
         "pollinations_key_set": poll_ready,
+        "image_key_counts": {
+            "cloudflare": len(cf_tokens),
+            "gemini": len(gemini_keys),
+            "huggingface": len(hf_tokens),
+            "pollinations": len(poll_keys),
+        },
     }
 
 
@@ -601,16 +650,19 @@ def health_check():
 def test_image_provider():
     """Diagnostic endpoint verifying Cloudflare, Gemini, Hugging Face, and Pollinations image generation."""
     cf_acc, cf_tok = _get_cf_credentials()
-    hf_tok = _get_hf_token()
-    if not (cf_acc and cf_tok) and not GEMINI_API_KEY and not hf_tok and not POLLINATIONS_API_KEY:
+    cf_tokens = _get_cf_tokens()
+    gemini_keys = _get_gemini_image_keys()
+    hf_tokens = _get_hf_tokens()
+    poll_keys = _get_pollinations_keys()
+    if not (cf_acc and cf_tokens) and not gemini_keys and not hf_tokens and not poll_keys:
         return {
             "ok": False,
-            "error": "No image provider keys configured (need CF_ACCOUNT_ID+CF_API_TOKEN, GEMINI_API_KEY, HF_TOKEN, or POLLINATIONS_API_KEY)",
+            "error": "No image provider keys configured (need Cloudflare, Gemini, Hugging Face, or Pollinations credentials)",
             "cf_account_set": bool(cf_acc),
             "cf_token_set": bool(cf_tok),
-            "gemini_key_set": bool(GEMINI_API_KEY),
-            "hf_key_set": bool(hf_tok),
-            "pollinations_key_set": bool(POLLINATIONS_API_KEY),
+            "gemini_key_set": bool(gemini_keys),
+            "hf_key_set": bool(hf_tokens),
+            "pollinations_key_set": bool(poll_keys),
         }
     test_path = os.path.join(OUTPUT_DIR, f"test_img_{uuid.uuid4().hex[:6]}.jpg")
     try:
@@ -624,18 +676,18 @@ def test_image_provider():
             "provider": used_provider,
             "bytes": size,
             "cf_ready": bool(cf_acc and cf_tok),
-            "gemini_ready": bool(GEMINI_API_KEY),
-            "hf_ready": bool(hf_tok),
-            "pollinations_ready": bool(POLLINATIONS_API_KEY),
+            "gemini_ready": bool(gemini_keys),
+            "hf_ready": bool(hf_tokens),
+            "pollinations_ready": bool(poll_keys),
         }
     except Exception as e:
         return {
             "ok": False,
             "error": str(e),
             "cf_ready": bool(cf_acc and cf_tok),
-            "gemini_ready": bool(GEMINI_API_KEY),
-            "hf_ready": bool(hf_tok),
-            "pollinations_ready": bool(POLLINATIONS_API_KEY),
+            "gemini_ready": bool(gemini_keys),
+            "hf_ready": bool(hf_tokens),
+            "pollinations_ready": bool(poll_keys),
         }
 
 
@@ -1360,10 +1412,11 @@ def _extract_cf_image_bytes(res: httpx.Response, model_slug: str) -> bytes:
     )
 
 
-def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16", api_token: Optional[str] = None) -> bool:
     """Tier 1 (Primary): Generates a 2D cartoon frame via Cloudflare Workers AI."""
     global _CF_LAST_CALL
     cf_acc, cf_tok = _get_cf_credentials()
+    cf_tok = api_token or cf_tok
     if not (cf_acc and cf_tok):
         raise RuntimeError("Missing CF_ACCOUNT_ID or CF_API_TOKEN")
 
@@ -1430,10 +1483,11 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
     raise last_err or RuntimeError("Cloudflare image generation failed")
 
 
-def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16", api_key: Optional[str] = None) -> bool:
     """Tier 2 (Secondary): Generates a 2D cartoon frame via Google Gemini API (GEMINI_API_KEY)."""
     global _GEMINI_IMG_LAST_CALL
-    if not GEMINI_API_KEY:
+    api_key = api_key or GEMINI_API_KEY
+    if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY")
 
     valid_ar = aspect_ratio if aspect_ratio in ("1:1", "9:16", "16:9", "3:4", "4:3") else "9:16"
@@ -1443,7 +1497,7 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
         valid_ar,
     )
     headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
+        "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
     payload_variants = [
@@ -1455,7 +1509,7 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
     backoff = [2.0, 5.0, 10.0]
 
     for model_slug in GEMINI_IMAGE_MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_slug}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_slug}:generateContent?key={urllib.parse.quote(api_key)}"
         active_prompt = clean_prompt
         for attempt in range(3):
             elapsed = time.time() - _GEMINI_IMG_LAST_CALL
@@ -1475,8 +1529,9 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
                 _GEMINI_IMG_LAST_CALL = time.time()
                 res = client.post(url, headers=headers, json=payload, timeout=90.0)
                 if res.status_code == 429:
-                    last_err = RuntimeError(f"Gemini ({model_slug}) HTTP 429 quota exceeded")
-                    break
+                    raise RuntimeError(f"Gemini ({model_slug}) HTTP 429 quota/rate limit exhausted for this key")
+                if res.status_code in (401, 403):
+                    raise RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: key rejected or not authorized")
                 if res.status_code in (500, 502, 503, 504):
                     last_err = RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
                     if attempt < 2:
@@ -1523,6 +1578,9 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
             except Exception as e:
                 last_err = e
                 print(f"[GEMINI_IMAGE] {model_slug} attempt {attempt + 1} failed: {e}")
+                if any(marker in str(e) for marker in ("HTTP 429", "HTTP 401", "HTTP 403")):
+                    # The caller owns the key rotation; don't waste attempts/models on a rejected or exhausted key.
+                    raise
                 if attempt < 2:
                     time.sleep(1.5 * (attempt + 1))
                 continue
@@ -1530,12 +1588,13 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
     raise last_err or RuntimeError("Gemini image generation failed")
 
 
-def generate_pollinations_api_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+def generate_pollinations_api_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16", api_key: Optional[str] = None) -> bool:
     """Generates a 2D cartoon frame via Pollinations.ai."""
     ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
     clean_prompt = _sanitize_image_prompt(prompt, aspect_ratio)[:450]
     encoded = urllib.parse.quote(clean_prompt, safe="")
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
+    api_key = api_key or POLLINATIONS_API_KEY
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     last_err = None
 
     for base_url in ("https://image.pollinations.ai/prompt/", "https://gen.pollinations.ai/image/"):
@@ -1570,9 +1629,9 @@ HF_IMAGE_MODELS = (
 )
 
 
-def generate_huggingface_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
+def generate_huggingface_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16", token: Optional[str] = None) -> bool:
     """Generates a 2D cartoon frame via Hugging Face Inference Router using HF_TOKEN."""
-    hf_tok = _get_hf_token()
+    hf_tok = token or _get_hf_token()
     if not hf_tok:
         raise RuntimeError("Missing HF_TOKEN on Render Environment")
 
@@ -1626,43 +1685,59 @@ def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, as
     3. Hugging Face Inference (`HF_TOKEN`)
     """
     errors = []
-    cf_acc, cf_tok = _get_cf_credentials()
-    hf_tok = _get_hf_token()
+    cf_acc, _ = _get_cf_credentials()
+    cf_tokens = _get_cf_tokens()
+    gemini_keys = _get_gemini_image_keys()
+    hf_tokens = _get_hf_tokens()
+    pollinations_keys = _get_pollinations_keys()
 
     # Tier 1: Cloudflare Workers AI (primary free-tier image engine)
-    if cf_acc and cf_tok:
-        try:
-            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return "cloudflare"
-        except Exception as e:
-            errors.append(f"Cloudflare: {e}")
-            print(f"[IMAGE_WATERFALL] Cloudflare failed for {os.path.basename(output_path)}: {e}")
+    if cf_acc and cf_tokens:
+        for index, token in enumerate(cf_tokens, start=1):
+            try:
+                if generate_cloudflare_image(client, prompt, output_path, aspect_ratio, token):
+                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                        return f"cloudflare-key-{index}"
+            except Exception as e:
+                errors.append(f"Cloudflare key {index}: {str(e)[:160]}")
+                print(f"[IMAGE_WATERFALL] Cloudflare key {index} failed for {os.path.basename(output_path)}: {str(e)[:160]}")
 
     # Tier 2: Google Gemini Image API (skip immediately if quota/429 exhausted)
-    if GEMINI_API_KEY:
-        try:
-            if generate_gemini_image(client, prompt, output_path, aspect_ratio):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return "gemini"
-        except Exception as e:
-            err_str = str(e)
-            errors.append(f"Gemini: {err_str[:180]}")
-            print(f"[IMAGE_WATERFALL] Gemini failed for {os.path.basename(output_path)}: {err_str[:180]}")
+    if gemini_keys:
+        for index, api_key in enumerate(gemini_keys, start=1):
+            try:
+                if generate_gemini_image(client, prompt, output_path, aspect_ratio, api_key):
+                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                        return f"gemini-key-{index}"
+            except Exception as e:
+                err_str = str(e)
+                errors.append(f"Gemini key {index}: {err_str[:160]}")
+                print(f"[IMAGE_WATERFALL] Gemini key {index} failed for {os.path.basename(output_path)}: {err_str[:160]}")
 
     # Tier 3: Hugging Face Inference (optional if DNS/router reachable)
-    if hf_tok:
+    if hf_tokens:
+        for index, token in enumerate(hf_tokens, start=1):
+            try:
+                if generate_huggingface_image(client, prompt, output_path, aspect_ratio, token):
+                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                        return f"huggingface-key-{index}"
+            except Exception as e:
+                errors.append(f"HuggingFace key {index}: {str(e)[:140]}")
+                print(f"[IMAGE_WATERFALL] Hugging Face key {index} failed for {os.path.basename(output_path)}: {str(e)[:140]}")
+
+    # Pollinations was implemented previously but never reached by the provider waterfall.
+    for index, api_key in enumerate(pollinations_keys, start=1):
         try:
-            if generate_huggingface_image(client, prompt, output_path, aspect_ratio):
+            if generate_pollinations_api_image(client, prompt, output_path, aspect_ratio, api_key):
                 if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return "huggingface"
+                    return f"pollinations-key-{index}"
         except Exception as e:
-            errors.append(f"HuggingFace: {str(e)[:140]}")
-            print(f"[IMAGE_WATERFALL] Hugging Face failed for {os.path.basename(output_path)}: {str(e)[:140]}")
+            errors.append(f"Pollinations key {index}: {str(e)[:140]}")
+            print(f"[IMAGE_WATERFALL] Pollinations key {index} failed for {os.path.basename(output_path)}: {str(e)[:140]}")
 
     if errors:
         raise RuntimeError("Image providers failed -> " + " | ".join(errors))
-    raise RuntimeError("No image provider keys configured on Render")
+    raise RuntimeError("No image provider keys configured (set Cloudflare, Gemini, Hugging Face, or Pollinations image keys)")
 
 
 # Backward-compatible alias used across all draft/storyboard/reel endpoints
