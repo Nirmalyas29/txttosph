@@ -1649,26 +1649,69 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
         raise RuntimeError(f"FFmpeg Ken Burns failed on scene {clip_index + 1}: {err_tail}")
 
 
+def _probe_size(path: str):
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+             "-of", "csv=p=0:s=x", path], capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+        w, h = out.split("x")[:2]
+        return int(w), int(h)
+    except Exception:
+        return None
+
+
+def _concat_hard_cut(inputs: list, durs: list, out_path: str, fade: float):
+    """Fallback when xfade fails: re-encode a plain cut sequence with the same total length as the cross-faded one."""
+    in_args, filters, labels = [], [], []
+    size = _probe_size(inputs[0])
+    for i, p in enumerate(inputs):
+        in_args.extend(["-i", p])
+        keep = durs[i] + (fade if i == len(inputs) - 1 else 0.0)
+        sc = f"scale={size[0]}:{size[1]}:force_original_aspect_ratio=increase,crop={size[0]}:{size[1]}," if size else ""
+        filters.append(f"[{i}:v]{sc}fps=18,setsar=1,format=yuv420p,trim=duration={keep:.3f},setpts=PTS-STARTPTS[c{i}]")
+        labels.append(f"[c{i}]")
+    filters.append("".join(labels) + f"concat=n={len(inputs)}:v=1:a=0[vout]")
+    subprocess.run([
+        "ffmpeg", "-y", *in_args, "-filter_complex", ";".join(filters), "-map", "[vout]",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-threads", "1", "-an", out_path,
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
 def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade: float, out_path: str) -> int:
     """
     Cross-fades `inputs` in order. durs[i] is the visible length of input i excluding the trailing
     `fade` overlap (every input except the last carries that extra tail). Returns the updated transition counter.
+    If FFmpeg rejects the transition graph, falls back to hard cuts so the render still finishes.
     """
     if len(inputs) == 1:
         shutil.copyfile(inputs[0], out_path)
         return counter
+    # Sanitise: finite, positive durations; every clip forced to one size / format / timebase.
+    safe = []
+    for d in durs:
+        try:
+            d = float(d)
+        except Exception:
+            d = 3.0
+        safe.append(d if d == d and 0.2 < d < 600 else 3.0)
+    durs = safe
+    size = _probe_size(inputs[0])
     in_args = []
     for p in inputs:
         in_args.extend(["-i", p])
     filters = []
-    # Normalize every clip to identical fps + timebase so xfade NEVER truncates at clip 1
     for i in range(len(inputs)):
-        filters.append(f"[{i}:v]fps=18,settb=AVTB,setpts=PTS-STARTPTS[v{i}]")
+        sc = f"scale={size[0]}:{size[1]}:force_original_aspect_ratio=increase,crop={size[0]}:{size[1]}," if size else ""
+        filters.append(f"[{i}:v]{sc}fps=18,setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{i}]")
     offset = durs[0]
     prev = "v0"
+    used = []
     for i in range(1, len(inputs)):
         trans = transitions[counter % len(transitions)]
         counter += 1
+        used.append(trans)
         filters.append(
             f"[{prev}][v{i}]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[xf{i}]"
         )
@@ -1681,12 +1724,19 @@ def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade
             "ffmpeg", "-y", *in_args,
             "-filter_complex", ";".join(filters),
             "-map", "[vout]",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
             "-threads", "1", "-an", out_path,
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError as e:
-        err_tail = (e.stderr or b"").decode("utf-8", errors="replace")[-400:]
-        raise RuntimeError(f"FFmpeg xfade transition failed: {err_tail}")
+        if not os.path.exists(out_path) or os.path.getsize(out_path) < 1000:
+            raise RuntimeError("xfade wrote an empty file")
+    except Exception as e:
+        err = (getattr(e, "stderr", b"") or b"").decode("utf-8", errors="replace")[-300:] or str(e)
+        print(f"[XFADE] failed ({used}): {err}. Falling back to hard cuts.")
+        try:
+            _concat_hard_cut(inputs, durs, out_path, fade)
+        except subprocess.CalledProcessError as e2:
+            tail = (e2.stderr or b"").decode("utf-8", errors="replace")[-400:]
+            raise RuntimeError(f"FFmpeg video stitching failed: {tail}")
     return counter
 
 
