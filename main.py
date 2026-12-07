@@ -1618,17 +1618,16 @@ def generate_huggingface_image(client: httpx.Client, prompt: str, output_path: s
 
 def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> str:
     """
-    Waterfall image generator across configured providers:
+    Image generator across free/configured providers (never fails on paid Pollinations 402):
     1. Cloudflare Workers AI (`CF_ACCOUNT_ID` + `CF_API_TOKEN`)
     2. Google Gemini (`GEMINI_API_KEY`)
     3. Hugging Face Inference (`HF_TOKEN`)
-    4. Pollinations.ai (`POLLINATIONS_API_KEY`)
     """
     errors = []
     cf_acc, cf_tok = _get_cf_credentials()
     hf_tok = _get_hf_token()
 
-    # Tier 1: Cloudflare Workers AI
+    # Tier 1: Cloudflare Workers AI (primary free-tier image engine)
     if cf_acc and cf_tok:
         try:
             if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
@@ -1638,38 +1637,29 @@ def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, as
             errors.append(f"Cloudflare: {e}")
             print(f"[IMAGE_WATERFALL] Cloudflare failed for {os.path.basename(output_path)}: {e}")
 
-    # Tier 2: Google Gemini Image API
+    # Tier 2: Google Gemini Image API (skip immediately if quota/429 exhausted)
     if GEMINI_API_KEY:
         try:
             if generate_gemini_image(client, prompt, output_path, aspect_ratio):
                 if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
                     return "gemini"
         except Exception as e:
-            errors.append(f"Gemini: {e}")
-            print(f"[IMAGE_WATERFALL] Gemini failed for {os.path.basename(output_path)}: {e}")
+            err_str = str(e)
+            errors.append(f"Gemini: {err_str[:180]}")
+            print(f"[IMAGE_WATERFALL] Gemini failed for {os.path.basename(output_path)}: {err_str[:180]}")
 
-    # Tier 3: Hugging Face Inference
+    # Tier 3: Hugging Face Inference (optional if DNS/router reachable)
     if hf_tok:
         try:
             if generate_huggingface_image(client, prompt, output_path, aspect_ratio):
                 if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
                     return "huggingface"
         except Exception as e:
-            errors.append(f"HuggingFace: {e}")
-            print(f"[IMAGE_WATERFALL] Hugging Face failed for {os.path.basename(output_path)}: {e}")
-
-    # Tier 4: Pollinations.ai
-    if True:
-        try:
-            if generate_pollinations_api_image(client, prompt, output_path, aspect_ratio):
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return "pollinations"
-        except Exception as e:
-            errors.append(f"Pollinations: {e}")
-            print(f"[IMAGE_WATERFALL] Pollinations failed for {os.path.basename(output_path)}: {e}")
+            errors.append(f"HuggingFace: {str(e)[:140]}")
+            print(f"[IMAGE_WATERFALL] Hugging Face failed for {os.path.basename(output_path)}: {str(e)[:140]}")
 
     if errors:
-        raise RuntimeError("All image providers failed -> " + " | ".join(errors))
+        raise RuntimeError("Image providers failed -> " + " | ".join(errors))
     raise RuntimeError("No image provider keys configured on Render")
 
 
@@ -2609,11 +2599,13 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
                 try:
                     generate_pollinations_image(client, prompt, img_path, req.aspect_ratio)
                     image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
-                    if not image_ok:
-                        JOBS[job_id]["image_error"] = f"Scene {idx + 1} image file missing or empty"
                 except Exception as img_err:
-                    image_ok = False
                     JOBS[job_id]["image_error"] = f"Scene {idx + 1}: {str(img_err)[:200]}"
+                    prev_img = next((os.path.join(OUTPUT_DIR, s["image_file"]) for s in reversed(scenes) if s.get("image_file") and os.path.exists(os.path.join(OUTPUT_DIR, s["image_file"])) and os.path.getsize(os.path.join(OUTPUT_DIR, s["image_file"])) > 2000), "")
+                    if prev_img:
+                        shutil.copyfile(prev_img, img_path)
+                        image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
+                        print(f"[DRAFT_IMG] Reused verified prior scene image for scene {idx + 1} after error: {img_err}")
 
                 quoted_src = extract_quoted_dialogues(spoken_text)
                 quoted_rom = extract_quoted_dialogues(analysis["romanized_text"])
@@ -3348,11 +3340,13 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 try:
                     generate_pollinations_image(client, vprompt, img_path, req.aspect_ratio)
                     image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
-                    if not image_ok:
-                        JOBS[job_id]["image_error"] = f"Scene {idx + 1} image file missing or empty"
                 except Exception as img_err:
-                    image_ok = False
                     JOBS[job_id]["image_error"] = f"Scene {idx + 1}: {str(img_err)[:200]}"
+                    prev_img = next((os.path.join(OUTPUT_DIR, s["image_file"]) for s in reversed(scenes) if s.get("image_file") and os.path.exists(os.path.join(OUTPUT_DIR, s["image_file"])) and os.path.getsize(os.path.join(OUTPUT_DIR, s["image_file"])) > 2000), "")
+                    if prev_img:
+                        shutil.copyfile(prev_img, img_path)
+                        image_ok = os.path.exists(img_path) and os.path.getsize(img_path) > 2000
+                        print(f"[AUTO_DRAFT_IMG] Reused verified prior scene image for scene {idx + 1} after error: {img_err}")
 
                 char_name = str(item.get("character", "")).strip() or f"Char_{idx + 1}"
                 char_key = (sc_voice, char_name.lower())
