@@ -1,6 +1,5 @@
 import os
 import re
-import math
 import base64
 import hmac
 import gc
@@ -1258,13 +1257,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 _GEMINI_IMG_LAST_CALL = 0.0
 _GEMINI_IMG_MIN_INTERVAL = 1.0
-_GEMINI_IMG_COOLDOWN_UNTIL = 0.0
-_GEMINI_IMG_COOLDOWN_SEC = 600
-
-
-def _is_quota_exhausted(body: str) -> bool:
-    b = (body or "").lower()
-    return any(k in b for k in ("quota", "billing", "resource_exhausted", "exceeded your current"))
 
 GEMINI_IMAGE_MODELS = (
     "gemini-2.5-flash-image",
@@ -1294,9 +1286,34 @@ def _sanitize_image_prompt(prompt: str, aspect_ratio: str = "9:16") -> str:
     return re.sub(r"\s+", " ", combined).strip()[:850]
 
 
+def _write_verified_image(img_bytes: bytes, output_path: str, aspect_ratio: str = "9:16") -> bool:
+    """Validates decoded image bytes with Pillow and writes a clean raster image for animation."""
+    if not img_bytes or len(img_bytes) < 500:
+        return False
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(img_bytes))
+        im.load()
+        w, h = im.size
+        if w < 128 or h < 128:
+            return False
+        rgb = im.convert("RGB")
+        rgb.save(output_path, format="JPEG", quality=92)
+        return os.path.exists(output_path) and os.path.getsize(output_path) > 2000
+    except Exception:
+        # Fallback if image bytes are already valid JPEG/PNG even without Pillow decode
+        if img_bytes[:2] in (b"\xff\xd8", b"\x89P") and len(img_bytes) > 2000:
+            with open(output_path, "wb") as f:
+                f.write(img_bytes)
+            return os.path.exists(output_path) and os.path.getsize(output_path) > 2000
+        return False
+
+
 def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
     """Primary 2D cartoon frame generator via Google Gemini API (GEMINI_API_KEY) for full-frame animation."""
-    global _GEMINI_IMG_LAST_CALL, _GEMINI_IMG_COOLDOWN_UNTIL
+    global _GEMINI_IMG_LAST_CALL
     if not GEMINI_API_KEY:
         raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
 
@@ -1310,9 +1327,20 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
     }
+    payload_variants = [
+        {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": {"aspectRatio": valid_ar},
+        },
+        {
+            "responseModalities": ["IMAGE"],
+        },
+        {
+            "responseModalities": ["TEXT", "IMAGE"],
+        },
+    ]
     last_err = None
     backoff = [2.0, 5.0, 10.0]
-    quota_hits = 0
 
     for model_slug in GEMINI_IMAGE_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_slug}:generateContent"
@@ -1322,27 +1350,18 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
             if elapsed < _GEMINI_IMG_MIN_INTERVAL:
                 time.sleep(_GEMINI_IMG_MIN_INTERVAL - elapsed)
 
+            gen_cfg = payload_variants[min(attempt, len(payload_variants) - 1)]
             payload = {
                 "contents": [{
                     "parts": [{
                         "text": f"Generate a single clean 2D cartoon illustration frame with no text or speech bubbles: {active_prompt}"
                     }]
                 }],
-                "generationConfig": {
-                    "responseModalities": ["IMAGE"],
-                    "imageConfig": {
-                        "aspectRatio": valid_ar,
-                    },
-                },
+                "generationConfig": gen_cfg,
             }
             try:
                 _GEMINI_IMG_LAST_CALL = time.time()
                 res = client.post(url, headers=headers, json=payload, timeout=90.0)
-                if res.status_code == 429 and _is_quota_exhausted(res.text):
-                    # Daily/plan quota is gone: retrying only wastes minutes. Try the next model once, then give up.
-                    last_err = RuntimeError(f"Gemini ({model_slug}) HTTP 429: quota exceeded")
-                    quota_hits += 1
-                    break
                 if res.status_code in (429, 500, 502, 503, 504):
                     last_err = RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: {res.text[:200]}")
                     if attempt < 2:
@@ -1358,6 +1377,7 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
                     last_err = RuntimeError(f"Gemini ({model_slug}) HTTP {res.status_code}: {res.text[:240]}")
                     if res.status_code == 400 and active_prompt != safe_fallback_prompt:
                         active_prompt = safe_fallback_prompt
+                    if attempt < 2:
                         continue
                     break
 
@@ -1375,18 +1395,15 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
                     if img_bytes:
                         break
 
-                if len(img_bytes) > 2000:
-                    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                    with open(output_path, "wb") as f:
-                        f.write(img_bytes)
-                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                        print(f"[GEMINI_IMAGE] Saved {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
-                        return True
+                if _write_verified_image(img_bytes, output_path, valid_ar):
+                    print(f"[GEMINI_IMAGE] Saved verified image {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
+                    return True
 
                 finish_reason = (candidates[0].get("finishReason") if candidates else "NO_CANDIDATES")
-                last_err = RuntimeError(f"Gemini ({model_slug}) returned no image bytes (finishReason={finish_reason})")
+                last_err = RuntimeError(f"Gemini ({model_slug}) returned invalid/empty image bytes (finishReason={finish_reason})")
                 if str(finish_reason).upper() in ("SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT") and active_prompt != safe_fallback_prompt:
                     active_prompt = safe_fallback_prompt
+                if attempt < 2:
                     continue
             except Exception as e:
                 last_err = e
@@ -1395,9 +1412,6 @@ def generate_gemini_image(client: httpx.Client, prompt: str, output_path: str, a
                     time.sleep(1.5 * (attempt + 1))
                 continue
 
-    if quota_hits >= len(GEMINI_IMAGE_MODELS):
-        _GEMINI_IMG_COOLDOWN_UNTIL = time.time() + _GEMINI_IMG_COOLDOWN_SEC
-        print(f"[GEMINI_IMAGE] quota exhausted on every model; using backup image providers for {_GEMINI_IMG_COOLDOWN_SEC // 60} min")
     raise last_err or RuntimeError("Gemini image generation failed with empty output")
 
 
@@ -1451,136 +1465,45 @@ def generate_cloudflare_image(client: httpx.Client, prompt: str, output_path: st
             res = client.post(url, headers=headers, json=payload, timeout=90.0)
             res.raise_for_status()
             img_bytes = _extract_cf_image_bytes(res, model_slug)
-            if len(img_bytes) > 2000:
-                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                with open(output_path, "wb") as f:
-                    f.write(img_bytes)
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                    return True
+            if _write_verified_image(img_bytes, output_path, aspect_ratio):
+                print(f"[CF_IMAGE] Saved verified image {output_path} via {model_slug} ({os.path.getsize(output_path)} bytes)")
+                return True
         except Exception as e:
             last_err = e
             continue
     raise last_err or RuntimeError("Cloudflare backup image generation failed")
 
 
-def generate_pollinations_free(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Free keyless backup (Pollinations flux). POLLINATIONS_API_KEY is used if set."""
-    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    clean = _sanitize_image_prompt(prompt, aspect_ratio)
-    encoded = urllib.parse.quote(clean[:700])
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
-    last_err = None
-    bases = ("https://image.pollinations.ai/prompt/", "https://gen.pollinations.ai/image/")
-    for attempt in range(3):
-        base = bases[attempt % len(bases)]
-        url = f"{base}{encoded}?model=flux&width={ar['w']}&height={ar['h']}&nologo=true&seed={random.randint(1000, 999999)}"
-        try:
-            res = client.get(url, headers=headers, timeout=75.0, follow_redirects=True)
-            if res.status_code == 429:
-                time.sleep(3 * (attempt + 1))
-                last_err = RuntimeError("Pollinations HTTP 429 (busy)")
-                continue
-            res.raise_for_status()
-            if len(res.content) > 2000 and (res.content[:2] in (b"\xff\xd8", b"\x89P") or res.content[:4] == b"RIFF"):
-                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                with open(output_path, "wb") as f:
-                    f.write(res.content)
-                return True
-            last_err = RuntimeError("Pollinations returned a non-image response")
-        except Exception as e:
-            last_err = e
-            time.sleep(1.5)
-    raise last_err or RuntimeError("Pollinations failed")
-
-
-def generate_placeholder_frame(prompt: str, output_path: str, aspect_ratio: str = "9:16") -> bool:
-    """Last resort: a clean gradient 'storyboard card' so the draft still completes.
-    Colours come from the prompt text, so neighbouring scenes look different. Replace it later with 'Regenerate visual'."""
-    import hashlib
-    from PIL import Image, ImageDraw, ImageFilter
-
-    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    w, h = int(ar["w"]), int(ar["h"])
-    digest = hashlib.sha256(str(prompt).encode("utf-8", "ignore")).digest()
-    rnd = random.Random(digest)
-
-    def col(i, lo=70, hi=210):
-        return tuple(lo + digest[(i + k) % 32] % (hi - lo) for k in range(3))
-
-    c1, c2 = col(0), col(7)
-    small_w, small_h = 64, max(64, int(64 * h / w))
-    grad = Image.new("RGB", (small_w, small_h))
-    px = grad.load()
-    for y in range(small_h):
-        for x in range(small_w):
-            t = (y / small_h * 0.8) + (x / small_w * 0.2)
-            px[x, y] = tuple(int(c1[k] * (1 - t) + c2[k] * t) for k in range(3))
-    img = grad.resize((w, h), Image.BICUBIC)
-    draw = ImageDraw.Draw(img, "RGBA")
-    for _ in range(7):  # soft bokeh circles
-        r = rnd.randint(int(w * 0.08), int(w * 0.28))
-        cx, cy = rnd.randint(0, w), rnd.randint(0, h)
-        c = col(rnd.randint(0, 20), 120, 255)
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*c, 55))
-    # simple character silhouette on a ground line
-    ground = int(h * 0.82)
-    draw.rectangle([0, ground, w, h], fill=(0, 0, 0, 60))
-    for i, fx in enumerate((0.34, 0.66)):
-        cx = int(w * fx)
-        body_h = int(h * 0.26)
-        head_r = int(w * 0.075)
-        shade = (20, 20, 40, 190)
-        draw.rounded_rectangle([cx - int(w * 0.09), ground - body_h, cx + int(w * 0.09), ground], radius=int(w * 0.04), fill=shade)
-        draw.ellipse([cx - head_r, ground - body_h - head_r * 2 + 8, cx + head_r, ground - body_h + 8], fill=shade)
-    img = img.filter(ImageFilter.GaussianBlur(1.2))
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    img.convert("RGB").save(output_path, "JPEG", quality=88)
-    return os.path.exists(output_path) and os.path.getsize(output_path) > 2000
-
-
-def _file_ok(path: str) -> bool:
-    return os.path.exists(path) and os.path.getsize(path) > 2000
-
-
-IMAGE_PROVIDER_LOG: list = []  # last few notes, shown by /api/status warnings
-
-
 def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16"):
-    """Never fails the draft because of one provider. Order:
-    Gemini (skipped while its quota is exhausted) -> Cloudflare (if configured) -> Pollinations (free) -> local placeholder.
-    Returns the name of the provider that produced the frame."""
-    errors = []
-
-    if GEMINI_API_KEY and time.time() >= _GEMINI_IMG_COOLDOWN_UNTIL:
+    """Primary scene image generator powered by GEMINI_API_KEY (with optional Cloudflare fallback if configured)."""
+    gemini_err = None
+    if GEMINI_API_KEY:
         try:
-            if generate_gemini_image(client, prompt, output_path, aspect_ratio) and _file_ok(output_path):
-                return "gemini"
+            if generate_gemini_image(client, prompt, output_path, aspect_ratio):
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return
+                raise RuntimeError(f"Gemini succeeded but file missing or empty: {output_path}")
         except Exception as e:
-            errors.append(f"Gemini: {str(e)[:120]}")
+            gemini_err = e
+            print(f"[IMAGE_GEN] Gemini image failed for {os.path.basename(output_path)}: {e}")
 
     cf_acc, cf_tok = _get_cf_credentials()
     if cf_acc and cf_tok:
         try:
-            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio) and _file_ok(output_path):
-                return "cloudflare"
-        except Exception as e:
-            errors.append(f"Cloudflare: {str(e)[:120]}")
+            if generate_cloudflare_image(client, prompt, output_path, aspect_ratio):
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                    return
+        except Exception as cf_e:
+            if gemini_err:
+                raise RuntimeError(f"Gemini image failed ({gemini_err}); Cloudflare backup failed ({cf_e})")
+            raise cf_e
 
-    try:
-        if generate_pollinations_free(client, prompt, output_path, aspect_ratio) and _file_ok(output_path):
-            return "pollinations"
-    except Exception as e:
-        errors.append(f"Pollinations: {str(e)[:120]}")
-
-    print(f"[IMAGE_GEN] all providers failed for {os.path.basename(output_path)}: {' | '.join(errors)}; using placeholder")
-    IMAGE_PROVIDER_LOG.append(" | ".join(errors))
-    del IMAGE_PROVIDER_LOG[:-5]
-    if generate_placeholder_frame(prompt, output_path, aspect_ratio):
-        return "placeholder"
-    raise RuntimeError("Image generation failed: " + " | ".join(errors))
+    if gemini_err:
+        raise gemini_err
+    raise RuntimeError("Missing GEMINI_API_KEY on Render Environment")
 
 
-# Backward-compatible alias so every draft/storyboard/reel route uses the same resilient chain
+# Backward-compatible alias so every draft/storyboard/reel route uses Gemini primary image generation
 generate_pollinations_image = generate_scene_image
 
 
@@ -1650,349 +1573,109 @@ def render_ken_burns_clip(img_path: str, duration: float, clip_index: int, outpu
         raise RuntimeError(f"FFmpeg Ken Burns failed on scene {clip_index + 1}: {err_tail}")
 
 
-def _probe_size(path: str):
+def _probe_clip_duration(video_path: str, fallback: float) -> float:
+    """Returns exact media duration in seconds via ffprobe, with safe fallback."""
     try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
-             "-of", "csv=p=0:s=x", path], capture_output=True, text=True, timeout=30,
-        ).stdout.strip()
-        w, h = out.split("x")[:2]
-        return int(w), int(h)
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                video_path,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        ).decode("utf-8", errors="ignore").strip()
+        val = float(out)
+        if val > 0.2:
+            return val
     except Exception:
-        return None
+        pass
+    return max(1.2, float(fallback))
 
 
-def _concat_hard_cut(inputs: list, durs: list, out_path: str, fade: float):
-    """Fallback when xfade fails: re-encode a plain cut sequence with the same total length as the cross-faded one."""
-    in_args, filters, labels = [], [], []
-    size = _probe_size(inputs[0])
+def _concat_fallback(inputs: list, out_path: str):
+    """Safe stream/re-encode concatenation fallback if xfade rejects an argument."""
+    if len(inputs) == 1:
+        shutil.copyfile(inputs[0], out_path)
+        return
+    in_args = []
+    v_labels = []
     for i, p in enumerate(inputs):
         in_args.extend(["-i", p])
-        keep = durs[i] + (fade if i == len(inputs) - 1 else 0.0)
-        sc = f"scale={size[0]}:{size[1]}:force_original_aspect_ratio=increase,crop={size[0]}:{size[1]}," if size else ""
-        filters.append(f"[{i}:v]{sc}fps=18,setsar=1,format=yuv420p,trim=duration={keep:.3f},setpts=PTS-STARTPTS[c{i}]")
-        labels.append(f"[c{i}]")
-    filters.append("".join(labels) + f"concat=n={len(inputs)}:v=1:a=0[vout]")
-    subprocess.run([
-        "ffmpeg", "-y", *in_args, "-filter_complex", ";".join(filters), "-map", "[vout]",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
+        v_labels.append(f"[{i}:v]fps=18,settb=AVTB,setsar=1,setpts=PTS-STARTPTS[v{i}]")
+    concat_filter = "".join(f"[v{i}]" for i in range(len(inputs))) + f"concat=n={len(inputs)}:v=1:a=0,format=yuv420p[vout]"
+    cmd = [
+        "ffmpeg", "-y", *in_args,
+        "-filter_complex", ";".join(v_labels + [concat_filter]),
+        "-map", "[vout]",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-threads", "1", "-an", out_path,
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
 def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade: float, out_path: str) -> int:
     """
-    Cross-fades `inputs` in order. durs[i] is the visible length of input i excluding the trailing
-    `fade` overlap (every input except the last carries that extra tail). Returns the updated transition counter.
-    If FFmpeg rejects the transition graph, falls back to hard cuts so the render still finishes.
+    Cross-fades `inputs` in order using actual probed durations and safe offset clamping so
+    FFmpeg's xfade filter never receives an out-of-range offset or invalid transition name.
     """
     if len(inputs) == 1:
         shutil.copyfile(inputs[0], out_path)
         return counter
-    # Sanitise: finite, positive durations; every clip forced to one size / format / timebase.
-    safe = []
-    for d in durs:
-        try:
-            d = float(d)
-        except Exception:
-            d = 3.0
-        safe.append(d if d == d and 0.2 < d < 600 else 3.0)
-    durs = safe
-    size = _probe_size(inputs[0])
+
+    safe_transitions = transitions or ["fade", "dissolve"]
+    actual_durs = [
+        _probe_clip_duration(p, durs[i] if i < len(durs) else 2.0)
+        for i, p in enumerate(inputs)
+    ]
+    min_clip_dur = min(actual_durs)
+    eff_fade = min(float(fade), max(0.15, min_clip_dur * 0.25))
+
     in_args = []
     for p in inputs:
         in_args.extend(["-i", p])
+
     filters = []
     for i in range(len(inputs)):
-        sc = f"scale={size[0]}:{size[1]}:force_original_aspect_ratio=increase,crop={size[0]}:{size[1]}," if size else ""
-        filters.append(f"[{i}:v]{sc}fps=18,setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{i}]")
-    offset = durs[0]
+        filters.append(f"[{i}:v]fps=18,settb=AVTB,setsar=1,setpts=PTS-STARTPTS[v{i}]")
+
+    # Running duration of the accumulated output stream so far
+    running_dur = actual_durs[0]
     prev = "v0"
-    used = []
+    used_transitions = 0
     for i in range(1, len(inputs)):
-        trans = transitions[counter % len(transitions)]
-        counter += 1
-        used.append(trans)
+        raw_trans = safe_transitions[(counter + i - 1) % len(safe_transitions)]
+        trans = re.sub(r"[^a-zA-Z0-9_]", "", str(raw_trans or "fade")) or "fade"
+        max_offset = max(0.1, running_dur - eff_fade - 0.05)
+        desired_offset = max(0.1, running_dur - eff_fade)
+        offset = min(desired_offset, max_offset)
         filters.append(
-            f"[{prev}][v{i}]xfade=transition={trans}:duration={fade}:offset={offset:.3f}[xf{i}]"
+            f"[{prev}][v{i}]xfade=transition={trans}:duration={eff_fade:.3f}:offset={offset:.3f}[xf{i}]"
         )
         prev = f"xf{i}"
-        if i < len(inputs) - 1:
-            offset += durs[i]
+        running_dur = max(0.5, offset + actual_durs[i])
+        used_transitions += 1
+
     filters.append(f"[{prev}]format=yuv420p[vout]")
     try:
         subprocess.run([
             "ffmpeg", "-y", *in_args,
             "-filter_complex", ";".join(filters),
             "-map", "[vout]",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
             "-threads", "1", "-an", out_path,
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if not os.path.exists(out_path) or os.path.getsize(out_path) < 1000:
-            raise RuntimeError("xfade wrote an empty file")
-    except Exception as e:
-        err = (getattr(e, "stderr", b"") or b"").decode("utf-8", errors="replace")[-300:] or str(e)
-        print(f"[XFADE] failed ({used}): {err}. Falling back to hard cuts.")
+        return counter + used_transitions
+    except subprocess.CalledProcessError as e:
+        err_tail = (e.stderr or b"").decode("utf-8", errors="replace")[-400:]
+        print(f"[XFADE_WARN] xfade failed ({err_tail}), falling back to clean concat")
         try:
-            _concat_hard_cut(inputs, durs, out_path, fade)
+            _concat_fallback(inputs, out_path)
+            return counter + used_transitions
         except subprocess.CalledProcessError as e2:
-            tail = (e2.stderr or b"").decode("utf-8", errors="replace")[-400:]
-            raise RuntimeError(f"FFmpeg video stitching failed: {tail}")
-    return counter
-
-
-# ---------------------------------------------------------------------------------------------
-# Frame-accurate animatic engine
-# Every frame is rendered from the real audio timeline, so picture and voice cannot drift:
-#   * scene boundaries sit exactly where the voice line starts (transitions are centred on the cut)
-#   * continuous camera move + "breathing" drift (no frame is ever static)
-#   * voice-driven talk pulse: the shot gently punches in on loud syllables
-#   * emotion beats: punch-in on arrival, shake for anger / shock, slow push for sad / suspense
-# ---------------------------------------------------------------------------------------------
-ANIM_FPS = 24
-
-
-def _ease_io(t: float) -> float:
-    t = 0.0 if t < 0 else 1.0 if t > 1 else t
-    return (1 - math.cos(math.pi * t)) / 2
-
-
-def _prep_source(img_path: str, out_w: int, out_h: int, scale: float = 1.45):
-    """Cover-fit the still to scale x output size so the camera can move without ever showing a border."""
-    from PIL import Image
-    im = Image.open(img_path).convert("RGB")
-    tw, th = int(out_w * scale), int(out_h * scale)
-    r = max(tw / im.width, th / im.height)
-    nw, nh = max(tw, int(im.width * r + 0.5)), max(th, int(im.height * r + 0.5))
-    im = im.resize((nw, nh), Image.LANCZOS)
-    l, t = (nw - tw) // 2, (nh - th) // 2
-    return im.crop((l, t, l + tw, t + th))
-
-
-def _env_at(env: list, t: float, fps: int = 12) -> float:
-    if not env:
-        return 0.0
-    x = t * fps
-    if x < 0 or x >= len(env) - 1:
-        return 0.0 if x < 0 or x >= len(env) else env[-1]
-    i = int(x)
-    f = x - i
-    return env[i] * (1 - f) + env[i + 1] * f
-
-
-def _camera(shot: dict, t: float, dur: float, out_w: int, out_h: int, src_w: int, src_h: int):
-    """Returns the float crop box (x0,y0,x1,y1) inside the prepared source for time t of this shot."""
-    cfg = TONE_MOTION.get(shot["tone"], TONE_MOTION["solo"])
-    move = cfg["order"][shot["index"] % len(cfg["order"])]
-    zmax = max(cfg["zoom"], 0.12)
-    emo = shot["emotion"]
-    inten = shot["intensity"]
-    p = _ease_io(t / max(dur, 0.1))
-    base = src_w / out_w  # source px per output px at zoom 1 (== prep scale)
-    pan_z = 1 + max(0.12, zmax * 0.8)
-    cx, cy = 0.5, 0.5
-    if emo in ("sad", "suspense", "calm", "whisper") and move in (6,):
-        move = 0
-    if move == 0:
-        z = 1 + zmax * p
-    elif move == 1:
-        z = 1 + zmax * (1 - p)
-    elif move == 2:
-        z, cx = pan_z, 0.0 + p
-    elif move == 3:
-        z, cx = pan_z, 1.0 - p
-    elif move == 4:
-        z, cx, cy = 1 + zmax * p, 0.35 + 0.4 * p, 0.7 - 0.4 * p
-    elif move == 5:
-        z, cy = pan_z, p
-    elif move == 6:
-        z = 1 + zmax * (1 - math.exp(-7 * t / max(dur, 0.1)))
-    else:
-        z, cy = 1 + zmax * p, 0.3
-    # live "breathing" so even holds feel handheld-alive
-    z *= 1 + 0.006 * math.sin(2 * math.pi * 0.35 * t + shot["index"])
-    jx = 0.004 * math.sin(2 * math.pi * 0.23 * t + shot["index"] * 1.7)
-    jy = 0.004 * math.cos(2 * math.pi * 0.31 * t + shot["index"] * 0.9)
-    # voice-driven talk pulse
-    pulse = _env_at(shot["env"], t - shot["env_shift"]) if shot["env"] else 0.0
-    z *= 1 + 0.018 * pulse * (0.7 + 0.3 * inten)
-    jy += -0.004 * pulse
-    # emotion beats
-    if t < 0.28 and emo in ("excited", "surprised", "angry", "funny"):
-        z *= 1 + 0.07 * (1 - t / 0.28) ** 2
-    if emo in ("angry", "surprised") and inten >= 2:
-        amp = 0.006 * (inten - 1) * (0.5 + pulse)
-        jx += amp * math.sin(t * 61.0)
-        jy += amp * math.cos(t * 53.0)
-    z = max(1.0, z)
-    bw, bh = base * out_w / z, base * out_h / z
-    # centre in [0..1] over the free travel range
-    x0 = (src_w - bw) * min(1, max(0, cx + jx * 6))
-    y0 = (src_h - bh) * min(1, max(0, cy + jy * 6))
-    x0 = min(max(0.0, x0), src_w - bw)
-    y0 = min(max(0.0, y0), src_h - bh)
-    return (x0, y0, x0 + bw, y0 + bh)
-
-
-def _vignette(out_w: int, out_h: int):
-    import numpy as np
-    yy, xx = np.mgrid[0:out_h, 0:out_w].astype("float32")
-    d = ((xx - out_w / 2) / (out_w / 2)) ** 2 + ((yy - out_h / 2) / (out_h / 2)) ** 2
-    v = 1.0 - 0.28 * np.clip(d - 0.35, 0, 1.2)
-    return (np.clip(v, 0.55, 1.0) * 256).astype("uint16")[:, :, None]
-
-
-def _blend(a, b, p: float, kind: str):
-    """a,b: uint8 HxWx3 arrays; p 0..1 progress of the incoming shot."""
-    import numpy as np
-    h, w = a.shape[:2]
-    p = _ease_io(p)
-    k = (kind or "fade").lower()
-    if k in ("slideup", "slideleft", "smoothleft", "smoothright", "slideright"):
-        out = np.empty_like(a)
-        if k == "slideup":
-            s = int(h * p)
-            out[: h - s] = a[s:]
-            out[h - s :] = b[: s] if s else out[h - s :]
-        else:
-            s = int(w * p)
-            if k in ("slideright", "smoothright"):
-                out[:, s:] = a[:, : w - s]
-                out[:, :s] = b[:, w - s :]
-            else:
-                out[:, : w - s] = a[:, s:]
-                out[:, w - s :] = b[:, :s]
-        return out
-    if k.startswith("wipe"):
-        out = a.copy()
-        s = int(w * p)
-        if k == "wipeleft":
-            out[:, w - s :] = b[:, w - s :]
-        else:
-            out[:, :s] = b[:, :s]
-        return out
-    if k in ("circleopen", "radial"):
-        yy, xx = np.ogrid[:h, :w]
-        r = p * math.hypot(w / 2, h / 2)
-        m = ((xx - w / 2) ** 2 + (yy - h / 2) ** 2) <= r * r
-        out = a.copy()
-        out[m] = b[m]
-        return out
-    f = int(p * 256)
-    return ((a.astype("uint16") * (256 - f) + b.astype("uint16") * f) >> 8).astype("uint8")
-
-
-def render_animatic_video(
-    image_paths: list,
-    durations: list,
-    out_path: str,
-    tone_key: str,
-    aspect_ratio: str,
-    transitions: list,
-    lipsync_meta: list | None = None,
-    intro_sec: float = 0.0,
-    progress=None,
-    fps: int = ANIM_FPS,
-):
-    """Renders the silent picture track. Total length == sum(durations) to the frame, so it matches the audio."""
-    import numpy as np
-    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
-    out_w, out_h = int(ar["w"]), int(ar["h"])
-    n_scenes = len(image_paths)
-    durs = [max(0.4, float(d)) for d in durations]
-    starts = [sum(durs[:i]) for i in range(n_scenes)]
-    total_sec = sum(durs)
-    total_frames = int(round(total_sec * fps))
-    # Transition width: short and centred on the boundary, never longer than a third of either scene
-    tw = [min(0.30, durs[i] / 3, durs[i + 1] / 3) for i in range(n_scenes - 1)]
-
-    shots = []
-    for i in range(n_scenes):
-        meta = (lipsync_meta[i] if lipsync_meta and i < len(lipsync_meta) else None) or {}
-        emo = str(meta.get("emotion") or "neutral").lower()
-        shots.append({
-            "index": i, "tone": tone_key, "emotion": emo, "intensity": 2,
-            "env": meta.get("rms") or [], "env_shift": intro_sec if i == 0 else 0.0,
-        })
-
-    src_cache: dict = {}
-
-    def get_src(i):
-        if i not in src_cache:
-            for k in [k for k in src_cache if k < i - 1]:
-                del src_cache[k]
-            src_cache[i] = _prep_source(image_paths[i], out_w, out_h)
-        return src_cache[i]
-
-    vig = _vignette(out_w, out_h)
-    from PIL import Image
-
-    def frame_of(i, t_abs):
-        src = get_src(i)
-        t = t_abs - starts[i]
-        box = _camera(shots[i], max(0.0, t), durs[i] + 0.6, out_w, out_h, src.width, src.height)
-        im = src.resize((out_w, out_h), Image.BICUBIC, box=box)
-        return np.asarray(im)
-
-    cmd = [
-        "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}",
-        "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-        "-pix_fmt", "yuv420p", "-threads", "2", "-movflags", "+faststart", out_path,
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        scene = 0
-        for n in range(total_frames):
-            t = n / fps
-            while scene < n_scenes - 1 and t >= starts[scene + 1]:
-                scene += 1
-            cur = scene
-            a = frame_of(cur, t)
-            # inside a transition window centred on a boundary?
-            blended = None
-            if cur < n_scenes - 1:
-                b0 = starts[cur + 1]
-                if t >= b0 - tw[cur] / 2:
-                    p = (t - (b0 - tw[cur] / 2)) / tw[cur]
-                    nxt = frame_of(cur + 1, t)
-                    kind = transitions[cur % len(transitions)] if transitions else "fade"
-                    blended = _blend(a, nxt, p, kind)
-            if blended is None and cur > 0:
-                b0 = starts[cur]
-                if t < b0 + tw[cur - 1] / 2:
-                    p = (t - (b0 - tw[cur - 1] / 2)) / tw[cur - 1]
-                    prv = frame_of(cur - 1, t)
-                    kind = transitions[(cur - 1) % len(transitions)] if transitions else "fade"
-                    blended = _blend(prv, a, p, kind)
-            fr = blended if blended is not None else a
-            fr = ((fr.astype("uint16") * vig) >> 8).astype("uint8")
-            proc.stdin.write(fr.tobytes())
-            if progress and n % 24 == 0:
-                progress(n / max(total_frames, 1))
-        proc.stdin.close()
-        err = proc.stderr.read().decode("utf-8", errors="replace")[-400:]
-        if proc.wait() != 0:
-            raise RuntimeError(f"FFmpeg encode failed: {err}")
-    except BrokenPipeError:
-        err = proc.stderr.read().decode("utf-8", errors="replace")[-400:]
-        raise RuntimeError(f"FFmpeg encode failed: {err}")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-    return total_sec
-
-
-def _media_seconds(path: str) -> float:
-    try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-            capture_output=True, text=True, timeout=30,
-        ).stdout.strip()
-        return float(out)
-    except Exception:
-        return 0.0
-
-
+            err_tail2 = (e2.stderr or b"").decode("utf-8", errors="replace")[-400:]
+            raise RuntimeError(f"FFmpeg xfade transition failed: {err_tail2}")
 
 
 def build_reel_video(
@@ -2006,7 +1689,6 @@ def build_reel_video(
     tone_key: str = "solo",
     aspect_ratio: str = "9:16",
     lipsync_meta: list | None = None,
-    intro_sec: float = 0.0,
 ):
     """
     Low-RAM Reel pipeline:
@@ -2024,7 +1706,7 @@ def build_reel_video(
 
     try:
         total = len(image_paths)
-        durs = [max(d, 1.6) for d in durations]
+        durs = [max(float(d), 1.6) for d in durations]
         counter = 0
 
         render_t0 = time.time()
@@ -2033,24 +1715,7 @@ def build_reel_video(
             JOBS[job_id]["total"] = total
             JOBS[job_id]["eta_seconds"] = int(total * 8)
 
-        animated_ok = False
-        try:
-            def _prog(x):
-                if job_id in JOBS:
-                    JOBS[job_id]["current"] = min(total, int(x * total) + 1)
-                    JOBS[job_id]["eta_seconds"] = int(max(0, (1 - x) * (time.time() - render_t0) / max(x, 0.02)))
-            render_animatic_video(
-                image_paths, durations, stitched_video, tone_key, aspect_ratio, transitions,
-                lipsync_meta=lipsync_meta, intro_sec=intro_sec, progress=_prog,
-            )
-            temp_files.extend([stitched_video, stitched_no_sub])
-            animated_ok = True
-        except Exception as anim_err:
-            print(f"[ANIMATIC] frame engine failed ({anim_err}); using legacy Ken Burns renderer")
-            if os.path.exists(stitched_video):
-                os.remove(stitched_video)
-
-        for b_start in (range(0, total, batch_size) if not animated_ok else []):
+        for b_start in range(0, total, batch_size):
             idxs = list(range(b_start, min(b_start + batch_size, total)))
             clips = []
             for gi in idxs:
@@ -2074,12 +1739,11 @@ def build_reel_video(
                 if os.path.exists(cp):
                     os.remove(cp)
             batch_paths.append(batch_out)
-            batch_durs.append(sum(durs[i] for i in idxs))
+            batch_durs.append(_probe_clip_duration(batch_out, sum(durs[i] for i in idxs)))
             temp_files.append(batch_out)
 
-        if not animated_ok:
-            temp_files.extend([stitched_video, stitched_no_sub])
-            _xfade_chain(batch_paths, batch_durs, transitions, counter, fade, stitched_video)
+        temp_files.extend([stitched_video, stitched_no_sub])
+        _xfade_chain(batch_paths, batch_durs, transitions, counter, fade, stitched_video)
 
         subprocess.run([
             "ffmpeg", "-y",
@@ -2088,7 +1752,7 @@ def build_reel_video(
             "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "192k",
-            "-t", f"{sum(durations):.3f}" if animated_ok else "9999", "-threads", "1",
+            "-threads", "1",
             "-movflags", "+faststart",
             stitched_no_sub,
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3085,7 +2749,6 @@ def process_storyboard_job(
                 tone_key=tone_key,
                 aspect_ratio=aspect_ratio,
                 lipsync_meta=lipsync_meta if enable_lipsync else None,
-                intro_sec=intro_ms / 1000.0,
             )
             if os.path.exists(out_ass):
                 os.remove(out_ass)
