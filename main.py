@@ -54,15 +54,25 @@ def _env_key_list(*names: str, numbered_prefixes: tuple[str, ...] = ()) -> list[
                 values.append(cleaned)
     for prefix in numbered_prefixes:
         for index in range(1, 21):
-            cleaned = (os.getenv(f"{prefix}_{index}") or "").strip().strip('"').strip("'")
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                values.append(cleaned)
+            # Render accepts environment-variable names containing hyphens; support
+            # both common numbered forms, e.g. GEMINI_API_KEY_2 and GEMINI_API_KEY-2.
+            for separator in ("_", "-"):
+                cleaned = (os.getenv(f"{prefix}{separator}{index}") or "").strip().strip('"').strip("'")
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    values.append(cleaned)
     return values
 
 
 def _get_gemini_image_keys() -> list[str]:
     return _env_key_list("GEMINI_API_KEYS", "GEMINI_API_KEY", numbered_prefixes=("GEMINI_API_KEY",))
+
+
+def _get_gemini_video_keys() -> list[str]:
+    return _env_key_list(
+        "GEMINI_VIDEO_API_KEYS", "GEMINI_VIDEO_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
+        numbered_prefixes=("GEMINI_VIDEO_API_KEY", "GEMINI_API_KEY"),
+    )
 
 
 def _get_cf_tokens() -> list[str]:
@@ -637,6 +647,8 @@ def health_check():
         "gemini_key_set": gemini_ready,
         "hf_key_set": hf_ready,
         "pollinations_key_set": poll_ready,
+        "gemini_video_key_count": len(_get_gemini_video_keys()),
+        "gemini_video_model": _clean_env("GEMINI_VIDEO_MODEL", default="gemini-omni-1.2-flash"),
         "image_key_counts": {
             "cloudflare": len(cf_tokens),
             "gemini": len(gemini_keys),
@@ -1915,6 +1927,124 @@ def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade
             raise RuntimeError(f"FFmpeg xfade transition failed: {err_tail2}")
 
 
+def _extract_gemini_omni_video(response_data: dict) -> bytes:
+    """Find inline MP4 bytes in the Interactions API response."""
+    def decode(encoded: str) -> bytes:
+        if encoded.startswith("data:") and "," in encoded:
+            encoded = encoded.split(",", 1)[1]
+        return base64.b64decode(encoded)
+
+    def find_video(node):
+        if isinstance(node, dict):
+            direct = node.get("output_video")
+            if isinstance(direct, dict) and isinstance(direct.get("data"), str):
+                return decode(direct["data"])
+            if node.get("type") == "video" and isinstance(node.get("data"), str):
+                return decode(node["data"])
+            for value in node.values():
+                found = find_video(value)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = find_video(value)
+                if found:
+                    return found
+        return None
+
+    video_bytes = find_video(response_data)
+    if video_bytes:
+        return video_bytes
+    detail = response_data.get("error") or response_data.get("status") or "No inline video was returned"
+    raise RuntimeError(f"Gemini Omni response contained no video data ({str(detail)[:180]})")
+
+
+def _generate_gemini_omni_clip(
+    client: httpx.Client,
+    image_path: str,
+    motion_prompt: str,
+    output_path: str,
+    duration_sec: float,
+    aspect_ratio: str,
+) -> None:
+    """Generate a short image-to-video clip, mute it, and fit it to the narration scene length."""
+    api_keys = _get_gemini_video_keys()
+    if not api_keys:
+        raise RuntimeError("No Gemini video key configured. Set GEMINI_VIDEO_API_KEYS or GEMINI_API_KEY.")
+    if not os.path.isfile(image_path):
+        raise RuntimeError("Scene image is missing for Gemini video generation")
+
+    with open(image_path, "rb") as image_file:
+        image_b64 = base64.b64encode(image_file.read()).decode("ascii")
+    prompt = (motion_prompt or "Animate the scene naturally.").strip()
+    prompt = (
+        "Create a short animated shot based on the supplied reference image. Preserve the same characters, "
+        "clothing, colors, art style, and scene layout. Do not add text, logos, or new characters. "
+        f"Use subtle, coherent character and environmental motion. Scene direction: {prompt}"
+    )[:2200]
+    ratio = aspect_ratio if aspect_ratio in ("9:16", "16:9", "1:1") else "9:16"
+    model = _clean_env("GEMINI_VIDEO_MODEL", default="gemini-omni-1.2-flash")
+    raw_path = f"{output_path}.raw.mp4"
+    errors = []
+
+    try:
+        video_bytes = None
+        for index, api_key in enumerate(api_keys, start=1):
+            try:
+                response = client.post(
+                    "https://generativelanguage.googleapis.com/v1beta/interactions",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "input": [
+                            {"type": "image", "data": image_b64, "mime_type": "image/jpeg"},
+                            {"type": "text", "text": prompt},
+                        ],
+                        "response_format": {
+                            "type": "video",
+                            "duration": "6s",
+                            "resolution": "720p",
+                            "aspect_ratio": ratio,
+                        },
+                    },
+                    timeout=600.0,
+                )
+                if response.status_code >= 400:
+                    message = response.text[:240]
+                    errors.append(f"key {index} HTTP {response.status_code}: {message}")
+                    continue
+
+                candidate_bytes = _extract_gemini_omni_video(response.json())
+                if len(candidate_bytes) < 2000:
+                    raise RuntimeError("Gemini Omni returned an empty or very small video")
+                video_bytes = candidate_bytes
+                break
+            except Exception as e:
+                errors.append(f"key {index}: {str(e)[:220]}")
+        if video_bytes is None:
+            raise RuntimeError("Gemini Omni video generation failed: " + " | ".join(errors[-4:]))
+
+        with open(raw_path, "wb") as raw_file:
+            raw_file.write(video_bytes)
+        dims = ASPECT_RATIOS.get(ratio, ASPECT_RATIOS["9:16"])
+        width, height = dims["w"], dims["h"]
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_path,
+                "-t", f"{max(1.6, float(duration_sec)):.3f}",
+                "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=24,format=yuv420p,setpts=PTS-STARTPTS",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                "-threads", "1", "-movflags", "+faststart", output_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    finally:
+        if os.path.exists(raw_path):
+            os.remove(raw_path)
+
+
 def build_reel_video(
     image_paths: list,
     durations: list,
@@ -1926,6 +2056,8 @@ def build_reel_video(
     tone_key: str = "solo",
     aspect_ratio: str = "9:16",
     lipsync_meta: list | None = None,
+    video_engine: str = "ffmpeg",
+    motion_prompts: list | None = None,
 ):
     """
     Low-RAM Reel pipeline:
@@ -1950,34 +2082,59 @@ def build_reel_video(
         if job_id in JOBS:
             JOBS[job_id]["current"] = 0
             JOBS[job_id]["total"] = total
-            JOBS[job_id]["eta_seconds"] = int(total * 8)
+            JOBS[job_id]["eta_seconds"] = int(total * (75 if video_engine == "gemini_omni" else 8))
 
-        for b_start in range(0, total, batch_size):
-            idxs = list(range(b_start, min(b_start + batch_size, total)))
-            clips = []
-            for gi in idxs:
-                # Proper whole-frame animated scene (full-frame smooth camera motion across entire canvas)
-                render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
-                clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
-                render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
-                temp_files.append(clip_path)
-                clips.append(clip_path)
-                if job_id in JOBS:
-                    done_count = gi + 1
-                    elapsed_r = time.time() - render_t0
-                    avg_per_scene = elapsed_r / max(done_count, 1)
-                    remaining = max(0, total - done_count)
-                    JOBS[job_id]["current"] = done_count
-                    JOBS[job_id]["eta_seconds"] = int(round(remaining * avg_per_scene + 6))
+        omni_client = httpx.Client(timeout=httpx.Timeout(600.0, connect=30.0)) if video_engine == "gemini_omni" else None
 
-            batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
-            counter = _xfade_chain(clips, [durs[i] for i in idxs], transitions, counter, fade, batch_out)
-            for cp in clips:
-                if os.path.exists(cp):
-                    os.remove(cp)
-            batch_paths.append(batch_out)
-            batch_durs.append(_probe_clip_duration(batch_out, sum(durs[i] for i in idxs)))
-            temp_files.append(batch_out)
+        try:
+            for b_start in range(0, total, batch_size):
+                idxs = list(range(b_start, min(b_start + batch_size, total)))
+                clips = []
+                for gi in idxs:
+                    # Proper whole-frame animated scene (full-frame smooth camera motion across entire canvas)
+                    render_dur = durs[gi] + (fade if gi < total - 1 else 0.0)
+                    clip_path = os.path.join(OUTPUT_DIR, f"{job_id}_kb_{gi}.mp4")
+                    use_omni = video_engine == "gemini_omni" and omni_client is not None
+                    if use_omni:
+                        prompt = motion_prompts[gi] if motion_prompts and gi < len(motion_prompts) else "Add natural, subtle motion to the characters and environment. Preserve the image composition and character appearance."
+                        try:
+                            _generate_gemini_omni_clip(
+                                omni_client,
+                                image_paths[gi],
+                                prompt,
+                                clip_path,
+                                render_dur,
+                                aspect_ratio,
+                            )
+                        except Exception as e:
+                            warning = f"Scene {gi + 1}: Gemini video generation failed; used FFmpeg motion instead ({str(e)[:180]})"
+                            print(f"[GEMINI_VIDEO_FALLBACK] {warning}")
+                            if job_id in JOBS:
+                                JOBS[job_id].setdefault("video_warnings", []).append(warning)
+                            render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
+                    else:
+                        render_ken_burns_clip(image_paths[gi], render_dur, gi, clip_path, tone_key, aspect_ratio)
+                    temp_files.append(clip_path)
+                    clips.append(clip_path)
+                    if job_id in JOBS:
+                        done_count = gi + 1
+                        elapsed_r = time.time() - render_t0
+                        avg_per_scene = elapsed_r / max(done_count, 1)
+                        remaining = max(0, total - done_count)
+                        JOBS[job_id]["current"] = done_count
+                        JOBS[job_id]["eta_seconds"] = int(round(remaining * max(avg_per_scene, 8 if video_engine == "ffmpeg" else 60) + 6))
+
+                batch_out = os.path.join(OUTPUT_DIR, f"{job_id}_batch_{b_start}.mp4")
+                counter = _xfade_chain(clips, [durs[i] for i in idxs], transitions, counter, fade, batch_out)
+                for cp in clips:
+                    if os.path.exists(cp):
+                        os.remove(cp)
+                batch_paths.append(batch_out)
+                batch_durs.append(_probe_clip_duration(batch_out, sum(durs[i] for i in idxs)))
+                temp_files.append(batch_out)
+        finally:
+            if omni_client is not None:
+                omni_client.close()
 
         temp_files.extend([stitched_video, stitched_no_sub])
         _xfade_chain(batch_paths, batch_durs, transitions, counter, fade, stitched_video)
@@ -2041,6 +2198,7 @@ def process_job(
     soundtrack_cues: list | None = None,
     quotes_only_srt: bool = True,
     enable_lipsync: bool = True,
+    video_engine: str = "ffmpeg",
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -2073,6 +2231,7 @@ def process_job(
         base_pause_ms = preset["pause_ms"]
         image_paths = []
         scene_durations = []
+        motion_prompts = []
         chunk_timings = []
         sfx_events = []  # list of (position_ms, cue_name)
         sfx_counts = {}
@@ -2171,6 +2330,7 @@ def process_job(
                         generate_scene_image(client, prompt, img_path, aspect_ratio)
                         image_paths.append(img_path)
                         scene_durations.append(per_scene_sec)
+                        motion_prompts.append(f"Animate the visual action: {prompt}. Story context: {text_to_speak}")
 
         # Build synced Hinglish SRT + ASS captions
         srt_entries = build_subtitle_entries(chunk_timings)
@@ -2249,6 +2409,8 @@ def process_job(
                 ass_path=out_ass if burn_subtitles else None,
                 tone_key=tone_key,
                 aspect_ratio=aspect_ratio,
+                video_engine=video_engine,
+                motion_prompts=motion_prompts,
             )
             for p in image_paths:
                 if os.path.exists(p):
@@ -2298,6 +2460,7 @@ async def create_job(
     caption_style: str = Form("yellow_pop"),
     soundtrack_cues_json: str = Form("[]"),
     quotes_only_srt: bool = Form(True),
+    video_engine: str = Form("ffmpeg"),
     x_passcode: str = Header(default=""),
 ):
     if not _authorized(x_passcode):
@@ -2305,6 +2468,10 @@ async def create_job(
 
     if book is None and not script_text.strip():
         raise HTTPException(status_code=400, detail="Upload a script file or paste script text")
+    if video_engine not in ("ffmpeg", "gemini_omni"):
+        raise HTTPException(status_code=400, detail="Unsupported video engine")
+    if output_format == "video" and video_engine == "gemini_omni" and not _get_gemini_video_keys():
+        raise HTTPException(status_code=400, detail="Gemini Omni video is selected but no Gemini video API key is configured")
 
     try:
         soundtrack_cues = json.loads(soundtrack_cues_json) if soundtrack_cues_json else []
@@ -2361,6 +2528,8 @@ async def create_job(
         caption_style,
         soundtrack_cues,
         quotes_only_srt,
+        True,
+        video_engine,
     )
     return {"job_id": job_id}
 
@@ -2800,6 +2969,7 @@ def process_storyboard_job(
     soundtrack_cues: list | None = None,
     quotes_only_srt: bool = True,
     enable_lipsync: bool = True,
+    video_engine: str = "ffmpeg",
 ):
     try:
         tone_key = reel_tone.lower().strip()
@@ -2822,6 +2992,7 @@ def process_storyboard_job(
         base_pause_ms = preset["pause_ms"]
         image_paths = []
         scene_durations = []
+        motion_prompts = []
         lipsync_meta = []
         chunk_timings = []
         sfx_events = []
@@ -2909,6 +3080,10 @@ def process_storyboard_job(
                         raise RuntimeError(f"Scene {idx + 1} image failed to save on disk")
                     image_paths.append(img_path)
                     scene_durations.append(chunk_sec)
+                    motion_prompts.append(
+                        f"Animate this scene while preserving its design. Visual direction: {sc.get('visual_prompt', '')}. "
+                        f"Story action: {raw_text}"
+                    )
                     if enable_lipsync:
                         lipsync_meta.append({
                             "rms": _extract_rms_envelope(scene_audio, fps=12),
@@ -2991,6 +3166,8 @@ def process_storyboard_job(
                 tone_key=tone_key,
                 aspect_ratio=aspect_ratio,
                 lipsync_meta=lipsync_meta if enable_lipsync else None,
+                video_engine=video_engine,
+                motion_prompts=motion_prompts,
             )
             if os.path.exists(out_ass):
                 os.remove(out_ass)
@@ -3027,10 +3204,15 @@ async def render_storyboard(
     soundtrack_cues_json: str = Form("[]"),
     quotes_only_srt: bool = Form(True),
     enable_lipsync: bool = Form(True),
+    video_engine: str = Form("ffmpeg"),
     x_passcode: str = Header(default=""),
 ):
     if not _authorized(x_passcode):
         raise HTTPException(status_code=401, detail="Invalid team passcode")
+    if video_engine not in ("ffmpeg", "gemini_omni"):
+        raise HTTPException(status_code=400, detail="Unsupported video engine")
+    if output_format == "video" and video_engine == "gemini_omni" and not _get_gemini_video_keys():
+        raise HTTPException(status_code=400, detail="Gemini Omni video is selected but no Gemini video API key is configured")
 
     try:
         scenes = json.loads(scenes_json)
@@ -3069,6 +3251,7 @@ async def render_storyboard(
         "has_srt": False,
         "has_audio": False,
         "has_voice": False,
+        "video_warnings": [],
     }
     background_tasks.add_task(
         process_storyboard_job,
@@ -3087,6 +3270,7 @@ async def render_storyboard(
         soundtrack_cues,
         quotes_only_srt,
         enable_lipsync,
+        video_engine,
     )
     return {"job_id": job_id}
 
