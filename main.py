@@ -3781,8 +3781,15 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 draft_gender = str(draft_item.get("character_gender", "unknown")).strip().lower()
                 if draft_name and draft_gender in ("male", "female"):
                     gender_votes.setdefault(draft_name, []).append(draft_gender)
+            def preferred_cast_gender(votes):
+                male_count = votes.count("male")
+                female_count = votes.count("female")
+                if male_count == female_count:
+                    return votes[0]
+                return "male" if male_count > female_count else "female"
+
             character_genders = {
-                name: max(("male", "female"), key=lambda g: (votes.count(g), -votes.index(g)))
+                name: preferred_cast_gender(votes)
                 for name, votes in gender_votes.items()
             }
 
