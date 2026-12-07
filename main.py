@@ -1,5 +1,6 @@
 import os
 import re
+import math
 import base64
 import hmac
 import gc
@@ -1740,6 +1741,260 @@ def _xfade_chain(inputs: list, durs: list, transitions: list, counter: int, fade
     return counter
 
 
+# ---------------------------------------------------------------------------------------------
+# Frame-accurate animatic engine
+# Every frame is rendered from the real audio timeline, so picture and voice cannot drift:
+#   * scene boundaries sit exactly where the voice line starts (transitions are centred on the cut)
+#   * continuous camera move + "breathing" drift (no frame is ever static)
+#   * voice-driven talk pulse: the shot gently punches in on loud syllables
+#   * emotion beats: punch-in on arrival, shake for anger / shock, slow push for sad / suspense
+# ---------------------------------------------------------------------------------------------
+ANIM_FPS = 24
+
+
+def _ease_io(t: float) -> float:
+    t = 0.0 if t < 0 else 1.0 if t > 1 else t
+    return (1 - math.cos(math.pi * t)) / 2
+
+
+def _prep_source(img_path: str, out_w: int, out_h: int, scale: float = 1.45):
+    """Cover-fit the still to scale x output size so the camera can move without ever showing a border."""
+    from PIL import Image
+    im = Image.open(img_path).convert("RGB")
+    tw, th = int(out_w * scale), int(out_h * scale)
+    r = max(tw / im.width, th / im.height)
+    nw, nh = max(tw, int(im.width * r + 0.5)), max(th, int(im.height * r + 0.5))
+    im = im.resize((nw, nh), Image.LANCZOS)
+    l, t = (nw - tw) // 2, (nh - th) // 2
+    return im.crop((l, t, l + tw, t + th))
+
+
+def _env_at(env: list, t: float, fps: int = 12) -> float:
+    if not env:
+        return 0.0
+    x = t * fps
+    if x < 0 or x >= len(env) - 1:
+        return 0.0 if x < 0 or x >= len(env) else env[-1]
+    i = int(x)
+    f = x - i
+    return env[i] * (1 - f) + env[i + 1] * f
+
+
+def _camera(shot: dict, t: float, dur: float, out_w: int, out_h: int, src_w: int, src_h: int):
+    """Returns the float crop box (x0,y0,x1,y1) inside the prepared source for time t of this shot."""
+    cfg = TONE_MOTION.get(shot["tone"], TONE_MOTION["solo"])
+    move = cfg["order"][shot["index"] % len(cfg["order"])]
+    zmax = max(cfg["zoom"], 0.12)
+    emo = shot["emotion"]
+    inten = shot["intensity"]
+    p = _ease_io(t / max(dur, 0.1))
+    base = src_w / out_w  # source px per output px at zoom 1 (== prep scale)
+    pan_z = 1 + max(0.12, zmax * 0.8)
+    cx, cy = 0.5, 0.5
+    if emo in ("sad", "suspense", "calm", "whisper") and move in (6,):
+        move = 0
+    if move == 0:
+        z = 1 + zmax * p
+    elif move == 1:
+        z = 1 + zmax * (1 - p)
+    elif move == 2:
+        z, cx = pan_z, 0.0 + p
+    elif move == 3:
+        z, cx = pan_z, 1.0 - p
+    elif move == 4:
+        z, cx, cy = 1 + zmax * p, 0.35 + 0.4 * p, 0.7 - 0.4 * p
+    elif move == 5:
+        z, cy = pan_z, p
+    elif move == 6:
+        z = 1 + zmax * (1 - math.exp(-7 * t / max(dur, 0.1)))
+    else:
+        z, cy = 1 + zmax * p, 0.3
+    # live "breathing" so even holds feel handheld-alive
+    z *= 1 + 0.006 * math.sin(2 * math.pi * 0.35 * t + shot["index"])
+    jx = 0.004 * math.sin(2 * math.pi * 0.23 * t + shot["index"] * 1.7)
+    jy = 0.004 * math.cos(2 * math.pi * 0.31 * t + shot["index"] * 0.9)
+    # voice-driven talk pulse
+    pulse = _env_at(shot["env"], t - shot["env_shift"]) if shot["env"] else 0.0
+    z *= 1 + 0.018 * pulse * (0.7 + 0.3 * inten)
+    jy += -0.004 * pulse
+    # emotion beats
+    if t < 0.28 and emo in ("excited", "surprised", "angry", "funny"):
+        z *= 1 + 0.07 * (1 - t / 0.28) ** 2
+    if emo in ("angry", "surprised") and inten >= 2:
+        amp = 0.006 * (inten - 1) * (0.5 + pulse)
+        jx += amp * math.sin(t * 61.0)
+        jy += amp * math.cos(t * 53.0)
+    z = max(1.0, z)
+    bw, bh = base * out_w / z, base * out_h / z
+    # centre in [0..1] over the free travel range
+    x0 = (src_w - bw) * min(1, max(0, cx + jx * 6))
+    y0 = (src_h - bh) * min(1, max(0, cy + jy * 6))
+    x0 = min(max(0.0, x0), src_w - bw)
+    y0 = min(max(0.0, y0), src_h - bh)
+    return (x0, y0, x0 + bw, y0 + bh)
+
+
+def _vignette(out_w: int, out_h: int):
+    import numpy as np
+    yy, xx = np.mgrid[0:out_h, 0:out_w].astype("float32")
+    d = ((xx - out_w / 2) / (out_w / 2)) ** 2 + ((yy - out_h / 2) / (out_h / 2)) ** 2
+    v = 1.0 - 0.28 * np.clip(d - 0.35, 0, 1.2)
+    return (np.clip(v, 0.55, 1.0) * 256).astype("uint16")[:, :, None]
+
+
+def _blend(a, b, p: float, kind: str):
+    """a,b: uint8 HxWx3 arrays; p 0..1 progress of the incoming shot."""
+    import numpy as np
+    h, w = a.shape[:2]
+    p = _ease_io(p)
+    k = (kind or "fade").lower()
+    if k in ("slideup", "slideleft", "smoothleft", "smoothright", "slideright"):
+        out = np.empty_like(a)
+        if k == "slideup":
+            s = int(h * p)
+            out[: h - s] = a[s:]
+            out[h - s :] = b[: s] if s else out[h - s :]
+        else:
+            s = int(w * p)
+            if k in ("slideright", "smoothright"):
+                out[:, s:] = a[:, : w - s]
+                out[:, :s] = b[:, w - s :]
+            else:
+                out[:, : w - s] = a[:, s:]
+                out[:, w - s :] = b[:, :s]
+        return out
+    if k.startswith("wipe"):
+        out = a.copy()
+        s = int(w * p)
+        if k == "wipeleft":
+            out[:, w - s :] = b[:, w - s :]
+        else:
+            out[:, :s] = b[:, :s]
+        return out
+    if k in ("circleopen", "radial"):
+        yy, xx = np.ogrid[:h, :w]
+        r = p * math.hypot(w / 2, h / 2)
+        m = ((xx - w / 2) ** 2 + (yy - h / 2) ** 2) <= r * r
+        out = a.copy()
+        out[m] = b[m]
+        return out
+    f = int(p * 256)
+    return ((a.astype("uint16") * (256 - f) + b.astype("uint16") * f) >> 8).astype("uint8")
+
+
+def render_animatic_video(
+    image_paths: list,
+    durations: list,
+    out_path: str,
+    tone_key: str,
+    aspect_ratio: str,
+    transitions: list,
+    lipsync_meta: list | None = None,
+    intro_sec: float = 0.0,
+    progress=None,
+    fps: int = ANIM_FPS,
+):
+    """Renders the silent picture track. Total length == sum(durations) to the frame, so it matches the audio."""
+    import numpy as np
+    ar = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9:16"])
+    out_w, out_h = int(ar["w"]), int(ar["h"])
+    n_scenes = len(image_paths)
+    durs = [max(0.4, float(d)) for d in durations]
+    starts = [sum(durs[:i]) for i in range(n_scenes)]
+    total_sec = sum(durs)
+    total_frames = int(round(total_sec * fps))
+    # Transition width: short and centred on the boundary, never longer than a third of either scene
+    tw = [min(0.30, durs[i] / 3, durs[i + 1] / 3) for i in range(n_scenes - 1)]
+
+    shots = []
+    for i in range(n_scenes):
+        meta = (lipsync_meta[i] if lipsync_meta and i < len(lipsync_meta) else None) or {}
+        emo = str(meta.get("emotion") or "neutral").lower()
+        shots.append({
+            "index": i, "tone": tone_key, "emotion": emo, "intensity": 2,
+            "env": meta.get("rms") or [], "env_shift": intro_sec if i == 0 else 0.0,
+        })
+
+    src_cache: dict = {}
+
+    def get_src(i):
+        if i not in src_cache:
+            for k in [k for k in src_cache if k < i - 1]:
+                del src_cache[k]
+            src_cache[i] = _prep_source(image_paths[i], out_w, out_h)
+        return src_cache[i]
+
+    vig = _vignette(out_w, out_h)
+    from PIL import Image
+
+    def frame_of(i, t_abs):
+        src = get_src(i)
+        t = t_abs - starts[i]
+        box = _camera(shots[i], max(0.0, t), durs[i] + 0.6, out_w, out_h, src.width, src.height)
+        im = src.resize((out_w, out_h), Image.BICUBIC, box=box)
+        return np.asarray(im)
+
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}",
+        "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        "-pix_fmt", "yuv420p", "-threads", "2", "-movflags", "+faststart", out_path,
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        scene = 0
+        for n in range(total_frames):
+            t = n / fps
+            while scene < n_scenes - 1 and t >= starts[scene + 1]:
+                scene += 1
+            cur = scene
+            a = frame_of(cur, t)
+            # inside a transition window centred on a boundary?
+            blended = None
+            if cur < n_scenes - 1:
+                b0 = starts[cur + 1]
+                if t >= b0 - tw[cur] / 2:
+                    p = (t - (b0 - tw[cur] / 2)) / tw[cur]
+                    nxt = frame_of(cur + 1, t)
+                    kind = transitions[cur % len(transitions)] if transitions else "fade"
+                    blended = _blend(a, nxt, p, kind)
+            if blended is None and cur > 0:
+                b0 = starts[cur]
+                if t < b0 + tw[cur - 1] / 2:
+                    p = (t - (b0 - tw[cur - 1] / 2)) / tw[cur - 1]
+                    prv = frame_of(cur - 1, t)
+                    kind = transitions[(cur - 1) % len(transitions)] if transitions else "fade"
+                    blended = _blend(prv, a, p, kind)
+            fr = blended if blended is not None else a
+            fr = ((fr.astype("uint16") * vig) >> 8).astype("uint8")
+            proc.stdin.write(fr.tobytes())
+            if progress and n % 24 == 0:
+                progress(n / max(total_frames, 1))
+        proc.stdin.close()
+        err = proc.stderr.read().decode("utf-8", errors="replace")[-400:]
+        if proc.wait() != 0:
+            raise RuntimeError(f"FFmpeg encode failed: {err}")
+    except BrokenPipeError:
+        err = proc.stderr.read().decode("utf-8", errors="replace")[-400:]
+        raise RuntimeError(f"FFmpeg encode failed: {err}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    return total_sec
+
+
+def _media_seconds(path: str) -> float:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+        return float(out)
+    except Exception:
+        return 0.0
+
+
+
+
 def build_reel_video(
     image_paths: list,
     durations: list,
@@ -1751,6 +2006,7 @@ def build_reel_video(
     tone_key: str = "solo",
     aspect_ratio: str = "9:16",
     lipsync_meta: list | None = None,
+    intro_sec: float = 0.0,
 ):
     """
     Low-RAM Reel pipeline:
@@ -1777,7 +2033,24 @@ def build_reel_video(
             JOBS[job_id]["total"] = total
             JOBS[job_id]["eta_seconds"] = int(total * 8)
 
-        for b_start in range(0, total, batch_size):
+        animated_ok = False
+        try:
+            def _prog(x):
+                if job_id in JOBS:
+                    JOBS[job_id]["current"] = min(total, int(x * total) + 1)
+                    JOBS[job_id]["eta_seconds"] = int(max(0, (1 - x) * (time.time() - render_t0) / max(x, 0.02)))
+            render_animatic_video(
+                image_paths, durations, stitched_video, tone_key, aspect_ratio, transitions,
+                lipsync_meta=lipsync_meta, intro_sec=intro_sec, progress=_prog,
+            )
+            temp_files.extend([stitched_video, stitched_no_sub])
+            animated_ok = True
+        except Exception as anim_err:
+            print(f"[ANIMATIC] frame engine failed ({anim_err}); using legacy Ken Burns renderer")
+            if os.path.exists(stitched_video):
+                os.remove(stitched_video)
+
+        for b_start in (range(0, total, batch_size) if not animated_ok else []):
             idxs = list(range(b_start, min(b_start + batch_size, total)))
             clips = []
             for gi in idxs:
@@ -1804,8 +2077,9 @@ def build_reel_video(
             batch_durs.append(sum(durs[i] for i in idxs))
             temp_files.append(batch_out)
 
-        temp_files.extend([stitched_video, stitched_no_sub])
-        _xfade_chain(batch_paths, batch_durs, transitions, counter, fade, stitched_video)
+        if not animated_ok:
+            temp_files.extend([stitched_video, stitched_no_sub])
+            _xfade_chain(batch_paths, batch_durs, transitions, counter, fade, stitched_video)
 
         subprocess.run([
             "ffmpeg", "-y",
@@ -1814,7 +2088,7 @@ def build_reel_video(
             "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "192k",
-            "-threads", "1",
+            "-t", f"{sum(durations):.3f}" if animated_ok else "9999", "-threads", "1",
             "-movflags", "+faststart",
             stitched_no_sub,
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2811,6 +3085,7 @@ def process_storyboard_job(
                 tone_key=tone_key,
                 aspect_ratio=aspect_ratio,
                 lipsync_meta=lipsync_meta if enable_lipsync else None,
+                intro_sec=intro_ms / 1000.0,
             )
             if os.path.exists(out_ass):
                 os.remove(out_ass)
