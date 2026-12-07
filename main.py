@@ -310,6 +310,22 @@ CHARACTER_VOICE_PROFILES = [
     {"pitch_st": -2.4, "eq": ",bass=g=6:f=120,treble=g=-3:f=3500"},                  # Heavy authoritative / elder
     {"pitch_st":  0.4, "eq": ",highpass=f=130,equalizer=f=2400:width_type=o:width=1.5:g=2.5"},  # Lighter energetic adult
 ]
+FEMALE_CHARACTER_VOICE_PROFILES = [
+    {"pitch_st": 0.0, "eq": ""},
+    {"pitch_st": 0.3, "eq": ",highpass=f=130,equalizer=f=2600:width_type=o:width=1.4:g=1.5"},
+    {"pitch_st": -0.2, "eq": ",equalizer=f=1900:width_type=o:width=1.5:g=2"},
+]
+
+
+def character_voice_profile(gender: str, index: int) -> dict:
+    """Vary characters' timbre without lowering female voices into a mismatched register."""
+    if gender == "female":
+        profiles = FEMALE_CHARACTER_VOICE_PROFILES
+    elif gender == "male":
+        profiles = CHARACTER_VOICE_PROFILES
+    else:
+        profiles = [CHARACTER_VOICE_PROFILES[0]]
+    return profiles[index % len(profiles)]
 
 SPEAKER_B_PITCH_ST = -1.6
 DIALOGUE_BASE_PAUSE_MS = 450
@@ -326,22 +342,80 @@ LANG_VOICES = {
     "ur": ["Zaid", "Saba"], "en": ["Amit", "Kavya"],
 }
 
+# Bodhan's published Indic-Speak voice table. Keep this separate from the
+# presentation order in LANG_VOICES so a model's choice can be checked.
+LANG_VOICE_GENDERS = {
+    "as": {"female": "Prastuti", "male": "Ankur"},
+    "bn": {"female": "Ishita", "male": "Sourav"},
+    "brx": {"female": "Gwrbw", "male": "Sansuma"},
+    "doi": {"female": "Preeti", "male": "Sham"},
+    "gu": {"female": "Dhara", "male": "Parth"},
+    "hi": {"female": "Kavya", "male": "Amit"},
+    "kn": {"female": "Deepika", "male": "Adarsh"},
+    "kok": {"female": "Anjali", "male": "Sandeep"},
+    "ks": {"female": "Zoon", "male": "Ishfaq"},
+    "mai": {"female": "Vaidehi", "male": "Madhukar"},
+    "ml": {"female": "Lakshmi", "male": "Kiran"},
+    "mni": {"female": "Thoibi", "male": "Chaoba"},
+    "mr": {"female": "Anagha", "male": "Chinmay"},
+    "ne": {"female": "Srijana", "male": "Sagar"},
+    "or": {"female": "Itishree", "male": "Akash"},
+    "pa": {"female": "Kaur", "male": "Manpreet"},
+    "sa": {"female": "Bharati", "male": "Aryaman"},
+    "sat": {"female": "Phulmani", "male": "Sibu"},
+    "sd": {"female": "Moomal", "male": "Rano"},
+    "ta": {"female": "Anitha", "male": "Arun"},
+    "te": {"female": "Sravani", "male": "Vamsi"},
+    "ur": {"female": "Saba", "male": "Zaid"},
+    "en": {"female": "Kavya", "male": "Amit"},
+}
+
+
+def voice_for_gender(target_lang: str, gender: str, fallback: str = "") -> str:
+    """Select a listed Bodhan voice that matches an explicit character gender."""
+    voices = LANG_VOICES.get(target_lang, [])
+    normalized_gender = (gender or "").strip().lower()
+    mapped = LANG_VOICE_GENDERS.get(target_lang, {}).get(normalized_gender)
+    if mapped and (not voices or mapped in voices):
+        return mapped
+    if fallback and (not voices or fallback in voices):
+        return fallback
+    return voices[0] if voices else (fallback or "Amit")
+
+
+def bodhan_style_for(emotion: str = "", tone_key: str = "") -> str:
+    """Map scene intent to Bodhan Indic-Speak's documented style names."""
+    emotion_style = {
+        "happy": "happy", "excited": "happy", "laughing": "happy",
+        "angry": "anger", "sad": "sad", "surprised": "surprise",
+        "scared": "fear",
+    }.get((emotion or "").strip().lower())
+    if emotion_style:
+        return emotion_style
+    return {
+        "comedy": "happy",
+        "sales": "advertisements",
+        "motivational": "educational lecture",
+        "solo": "single person narration audiobook",
+        "devotional": "single person narration audiobook",
+    }.get((tone_key or "").strip().lower(), "")
+
 _LABEL_RE = re.compile(
     r"^\s*[\(\[]?([^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24}(?:\s[^\s:\uff1a\-\u2013\u2014()\[\]\d]{1,24})?)[\)\]]?\s*[:\uff1a]\s+(?=\S)"
 )
 
 
 def detect_speaker_labels(lines: list):
-    """Returns (stripped_lines, speakers) when the script is written as 'Name: line'."""
+    """Returns stripped lines, stable A/B speaker IDs, and the aligned speaker names."""
     labels = []
     for ln in lines:
         m = _LABEL_RE.match(ln)
         labels.append(m.group(1).strip().lower() if m else None)
     found = [l for l in labels if l]
-    if len(found) * 2 < len(lines) or len(set(found)) < 2:
-        return lines, None
+    if not found:
+        return lines, None, None
     order = {}
-    stripped, speakers, last = [], [], "A"
+    stripped, speakers, speaker_names, last = [], [], [], "A"
     for ln, lab in zip(lines, labels):
         if lab:
             if lab not in order:
@@ -350,7 +424,8 @@ def detect_speaker_labels(lines: list):
             ln = _LABEL_RE.sub("", ln, count=1)
         stripped.append(ln)
         speakers.append(last)
-    return stripped, speakers
+        speaker_names.append(lab or next((name for name, speaker_id in order.items() if speaker_id == last), ""))
+    return stripped, speakers, speaker_names
 
 
 def heuristic_emotion(text: str):
@@ -960,7 +1035,15 @@ TTS_CACHE_DIR = os.path.join(OUTPUT_DIR, "tts_cache")
 os.makedirs(TTS_CACHE_DIR, exist_ok=True)
 
 
-def synthesize_bodhan_tts(client: httpx.Client, text_to_speak: str, voice: str, target_lang: str, headers: dict) -> bytes:
+def synthesize_bodhan_tts(
+    client: httpx.Client,
+    text_to_speak: str,
+    voice: str,
+    target_lang: str,
+    headers: dict,
+    emotion: str = "",
+    tone_key: str = "",
+) -> bytes:
     """
     Calls Bodhan Indic-Speak with:
     - Disk cache (avoids re-calling Bodhan for identical lines on re-renders)
@@ -970,18 +1053,22 @@ def synthesize_bodhan_tts(client: httpx.Client, text_to_speak: str, voice: str, 
     import hashlib
     global _BODHAN_LAST_CALL
 
-    cache_key = hashlib.sha256(f"{target_lang}|{voice}|{text_to_speak}".encode("utf-8")).hexdigest()[:24]
+    style = bodhan_style_for(emotion, tone_key)
+    cache_key = hashlib.sha256(f"{target_lang}|{voice}|{style}|{text_to_speak}".encode("utf-8")).hexdigest()[:24]
     cache_path = os.path.join(TTS_CACHE_DIR, f"{cache_key}.wav")
     if os.path.exists(cache_path) and os.path.getsize(cache_path) > 1000:
         with open(cache_path, "rb") as f:
             return f.read()
 
     last_err = None
+    instructions = {"lang": target_lang}
+    if style:
+        instructions["style"] = style
     payload = {
         "model": "indic-speak",
         "input": text_to_speak,
         "voice": voice,
-        "instructions": json.dumps({"lang": target_lang}),
+        "instructions": json.dumps(instructions),
     }
     backoff_429 = [12.0, 25.0, 45.0, 62.0]
 
@@ -1032,6 +1119,7 @@ def analyze_chunk_for_reel(
     num_scenes: int,
     want_video: bool,
     enable_sfx: bool,
+    speaker_name: str = "",
 ) -> dict:
     """
     Single Gemini call per chunk that returns:
@@ -1055,16 +1143,19 @@ def analyze_chunk_for_reel(
         "romanized_text": text_chunk,
         "sfx_cue": default_sfx,
         "scene_prompts": fallback_scenes if want_video else [],
+        "emotion": heuristic_emotion(text_chunk)[0],
+        "intensity": heuristic_emotion(text_chunk)[1],
+        "speaker_gender": "unknown",
     }
 
-    if not GEMINI_API_KEY:
+    analysis_keys = _get_gemini_image_keys()
+    if not analysis_keys and GEMINI_API_KEY:
+        analysis_keys = [GEMINI_API_KEY]
+    if not analysis_keys:
         return result
 
     models = GEMINI_MODELS
-    headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
 
     real = available_real_sfx()
     if real:
@@ -1095,23 +1186,40 @@ def analyze_chunk_for_reel(
         else 'Set "scene_prompts" to [].'
     )
 
+    speaker_instruction = (
+        f'The current speaker is labeled "{speaker_name}". Infer their gender only when the label, pronouns, or story context make it clear; otherwise return "unknown".'
+        if speaker_name else 'Infer the speaker gender only from explicit pronouns, relationships, or roles in this line; otherwise return "unknown".'
+    )
     prompt_text = (
         f'Analyze this spoken {lang_name} Reel narration line and return ONLY a valid JSON object with keys '
-        f'"romanized_text", "sfx_cue", and "scene_prompts".\n'
+        f'"romanized_text", "sfx_cue", "scene_prompts", "emotion", "intensity", and "speaker_gender".\n'
+        f'Overall delivery direction: {preset["voice_tone"]}. Use it as the narration baseline while preserving the line-specific emotion.\n'
         f'1. "romanized_text": Transliterate the EXACT spoken {lang_name} words into casual English letters (Hinglish/Romanized script) '
         f'so viewers read the {lang_name} words in English letters (example: "पूरा पैकेट तोड़ दो" -> "Pura packet tod do"). '
         f'Do NOT translate into English meaning—keep the exact spoken {lang_name} words in English letters.\n'
         f'2. "sfx_cue": {sfx_instruction}\n'
         f'3. {scene_instruction}\n\n'
+        f'4. "emotion": Choose the best matching value from {json.dumps(EMOTIONS)} based on the meaning and delivery of the line, not punctuation alone.\n'
+        f'5. "intensity": Integer 1, 2, or 3 for how strongly the emotion should be performed.\n'
+        f'6. "speaker_gender": "male", "female", or "unknown". {speaker_instruction}\n\n'
         f'Spoken narration: {text_chunk}'
     )
 
     payload = {"contents": [{"parts": [{"text": prompt_text}]}]}
 
-    for model in models:
+    # Rotate all configured Gemini keys for emotion/script analysis as well,
+    # so an exhausted primary key does not silently disable expressive TTS.
+    exhausted_analysis_keys = set()
+    for api_key, model in ((key, model) for key in analysis_keys for model in models):
+        if api_key in exhausted_analysis_keys:
+            continue
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
-            res = client.post(url, headers=headers, json=payload, timeout=30.0)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
+            request_headers = {**headers, "x-goog-api-key": api_key}
+            res = client.post(url, headers=request_headers, json=payload, timeout=30.0)
+            if res.status_code in (401, 403, 429):
+                exhausted_analysis_keys.add(api_key)
+                continue
             if res.status_code == 200:
                 data = res.json()
                 raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
@@ -1129,6 +1237,16 @@ def analyze_chunk_for_reel(
                         result["sfx_cue"] = cue
                     elif not enable_sfx:
                         result["sfx_cue"] = "none"
+
+                    emotion = str(parsed.get("emotion", "")).strip().lower()
+                    if emotion in EMOTIONS:
+                        result["emotion"] = emotion
+                    try:
+                        result["intensity"] = max(1, min(3, int(parsed.get("intensity", 2))))
+                    except (TypeError, ValueError):
+                        result["intensity"] = 2
+                    gender = str(parsed.get("speaker_gender", "unknown")).strip().lower()
+                    result["speaker_gender"] = gender if gender in ("male", "female") else "unknown"
 
                     if want_video and isinstance(parsed.get("scene_prompts"), list):
                         cleaned = [str(p).strip() for p in parsed["scene_prompts"] if str(p).strip()]
@@ -1766,7 +1884,7 @@ def _probe_clip_duration(video_path: str, fallback: float) -> float:
             return val
     except Exception:
         pass
-    return max(1.2, float(fallback))
+    return max(0.2, float(fallback))
 
 
 def _concat_fallback(inputs: list, out_path: str):
@@ -1957,7 +2075,7 @@ def _generate_gemini_omni_clip(
         subprocess.run(
             [
                 "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_path,
-                "-t", f"{max(1.6, float(duration_sec)):.3f}",
+                "-t", f"{max(0.6, float(duration_sec)):.3f}",
                 "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=24,format=yuv420p,setpts=PTS-STARTPTS",
                 "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
                 "-threads", "1", "-movflags", "+faststart", output_path,
@@ -2001,7 +2119,9 @@ def build_reel_video(
 
     try:
         total = len(image_paths)
-        durs = [max(float(d), 1.6) for d in durations]
+        # Do not stretch every short shot to 1.6 seconds: that accumulated
+        # per-scene expansion makes the video drift away from the narration.
+        durs = [max(float(d), 0.6) for d in durations]
         counter = 0
 
         render_t0 = time.time()
@@ -2173,31 +2293,21 @@ def process_job(
                 if mode == "translate" and not already_in_target:
                     text_to_speak = translate_chunk(client, chunk, target_lang, translate_headers, tone_key)
 
-                # Narration via Bodhan Indic-Speak (clean lang-only instructions + retry)
+                # Narration via Bodhan Indic-Speak with the analyzed delivery style.
                 spoken_clean = clean_for_tts(text_to_speak) or text_to_speak
-                wav_bytes = synthesize_bodhan_tts(client, spoken_clean, voice, target_lang, headers)
 
-                wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_{idx}.wav")
-                with open(wav_path, "wb") as f:
-                    f.write(wav_bytes)
-
-                seg = AudioSegment.from_wav(wav_path)
-                os.remove(wav_path)
-                sc_emo, sc_int = heuristic_emotion(spoken_clean)
-                seg = level_voice(apply_prosody(seg, sc_emo, sc_int))
-
-                seg_ms = len(seg)
+                # Analyze before synthesis so Bodhan gets the line's emotion/style
+                # as part of the request, instead of applying emotion only afterward.
+                estimated_sec = max(1.0, len(re.findall(r"\S+", spoken_clean)) / 2.6)
                 num_scenes = 0
                 if output_format == "video":
-                    approx_sec = (seg_ms + base_pause_ms) / 1000.0
+                    approx_sec = estimated_sec + base_pause_ms / 1000.0
                     num_scenes = max(1, min(3, int(round(approx_sec / preset["scene_cut_sec"]))))
                     if approx_sec >= 4.0 and num_scenes < 2:
                         num_scenes = 2
-
-                # Single Gemini call: Hinglish/Romanized SRT + script-aware SFX cue + 2D cartoon scene prompts
                 analysis = analyze_chunk_for_reel(
                     client=client,
-                    text_chunk=text_to_speak,
+                    text_chunk=spoken_clean,
                     target_lang=target_lang,
                     visual_style=visual_style,
                     tone_key=tone_key,
@@ -2205,6 +2315,22 @@ def process_job(
                     want_video=(output_format == "video"),
                     enable_sfx=use_sfx,
                 )
+                sc_emo = analysis.get("emotion") or heuristic_emotion(spoken_clean)[0]
+                sc_int = int(analysis.get("intensity") or heuristic_emotion(spoken_clean)[1])
+                wav_bytes = synthesize_bodhan_tts(
+                    client, spoken_clean, voice, target_lang, headers,
+                    emotion=sc_emo, tone_key=tone_key,
+                )
+
+                wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_{idx}.wav")
+                with open(wav_path, "wb") as f:
+                    f.write(wav_bytes)
+
+                seg = AudioSegment.from_wav(wav_path)
+                os.remove(wav_path)
+                seg = level_voice(apply_prosody(seg, sc_emo, sc_int))
+
+                seg_ms = len(seg)
 
                 # Record exact spoken start/end timestamps (offset by intro_ms for final audio)
                 chunk_start_ms = intro_ms + len(full_narration)
@@ -2242,7 +2368,9 @@ def process_job(
                     sfx_events.append((chunk_end_ms + 80, cue))
                     sfx_counts[cue] = sfx_counts.get(cue, 0) + 1
                     last_sfx_cue, last_sfx_pos = cue, chunk_end_ms
-                    effective_pause_ms = max(base_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
+                    # The effect starts 80 ms after speech. Leave enough silence
+                    # for it to finish before the next spoken line begins.
+                    effective_pause_ms = max(base_pause_ms, min(2600, len(sfx_seg) + 180))
 
                 scene_audio = seg + AudioSegment.silent(duration=effective_pause_ms)
                 full_narration += scene_audio
@@ -2290,6 +2418,7 @@ def process_job(
                 .fade_in(min(intro_ms, 1500))
                 .fade_out(min(outro_ms, 2500))
             )
+            bgm_looped = duck_music_under_narration(bgm_looped, full_narration, intro_ms)
             final_audio = bgm_looped.overlay(full_narration, position=intro_ms)
             del bgm, bgm_looped
         else:
@@ -2297,7 +2426,10 @@ def process_job(
 
         # Apply user-specified timestamped inbuilt soundtracks & SFX
         if soundtrack_cues:
-            final_audio = apply_timestamped_soundtracks(final_audio, soundtrack_cues, total_ms)
+            final_audio = apply_timestamped_soundtracks(
+                final_audio, soundtrack_cues, total_ms,
+                narration=full_narration, voice_start_ms=intro_ms,
+            )
 
         # Overlay script-aware laugh & meme sound effects at exact punchline timestamps
         for pos_ms, cue in sfx_events:
@@ -2570,7 +2702,43 @@ def get_or_generate_builtin_bgm(preset_id: str) -> str | None:
     return out_wav
 
 
-def apply_timestamped_soundtracks(final_audio: AudioSegment, cues: list, total_ms: int) -> AudioSegment:
+def duck_music_under_narration(
+    music: AudioSegment,
+    narration: AudioSegment,
+    voice_start_ms: int,
+    music_start_ms: int = 0,
+    duck_db: float = 9.0,
+    block_ms: int = 100,
+) -> AudioSegment:
+    """Lower music smoothly under speech so it does not mask or sound like a second voice."""
+    if len(music) == 0 or len(narration) == 0:
+        return music
+    active = []
+    for offset in range(0, len(music), block_ms):
+        voice_offset = music_start_ms + offset - voice_start_ms
+        voice_chunk = narration[max(0, voice_offset):max(0, voice_offset) + block_ms] if 0 <= voice_offset < len(narration) else AudioSegment.empty()
+        active.append(len(voice_chunk) > 0 and voice_chunk.dBFS > -48.0)
+
+    smoothed = []
+    for idx in range(len(active)):
+        nearby = active[max(0, idx - 2):min(len(active), idx + 3)]
+        smoothed.append(-abs(float(duck_db)) * (sum(nearby) / max(1, len(nearby))))
+
+    blocks = []
+    for idx, offset in enumerate(range(0, len(music), block_ms)):
+        block = music[offset:offset + block_ms]
+        block = block.apply_gain(smoothed[idx]) if smoothed[idx] else block
+        blocks.append(block.raw_data)
+    return music[:0]._spawn(b"".join(blocks))
+
+
+def apply_timestamped_soundtracks(
+    final_audio: AudioSegment,
+    cues: list,
+    total_ms: int,
+    narration: AudioSegment | None = None,
+    voice_start_ms: int = 0,
+) -> AudioSegment:
     """
     Overlays user-scheduled built-in soundtracks (BGM) and SFX at exact timestamps.
     Cue format: {"start": "00:05", "end": "00:18" (optional), "track": "suspense_drama"|"what_meme", "kind": "bgm"|"sfx", "volume_db": -18}
@@ -2606,6 +2774,10 @@ def apply_timestamped_soundtracks(final_audio: AudioSegment, cues: list, total_m
             looped = (seg * ((seg_len // max(len(seg), 1)) + 1))[:seg_len]
             fade_ms = min(400, seg_len // 4)
             looped = looped.fade_in(fade_ms).fade_out(fade_ms)
+            if narration is not None:
+                looped = duck_music_under_narration(
+                    looped, narration, voice_start_ms, music_start_ms=start_ms,
+                )
             final_audio = final_audio.overlay(looped, position=start_ms)
         else:
             sfx_seg = get_or_generate_sfx(track, max_ms=5000)
@@ -2724,17 +2896,19 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
         use_sfx = bool(req.enable_sfx) and (not mytho) and preset.get("default_sfx_allowed", True)
 
         raw_lines = [ln.strip() for ln in req.script_text.strip().splitlines() if ln.strip()]
-        stripped_lines, detected_speakers = detect_speaker_labels(raw_lines)
+        stripped_lines, detected_speakers, detected_names = detect_speaker_labels(raw_lines)
         if detected_speakers:
             chunks = stripped_lines
             speakers = detected_speakers
+            speaker_names = detected_names or [""] * len(chunks)
         else:
             chunks = chunk_text(req.script_text.strip(), max_chars=220)
             speakers = ["A"] * len(chunks)
+            speaker_names = [""] * len(chunks)
         if req.preview:
             chunks = chunks[:4]
             speakers = speakers[:4]
-        voice_b = pick_second_voice(req.target_lang, req.voice)
+            speaker_names = speaker_names[:4]
 
         JOBS[job_id]["total"] = len(chunks)
         JOBS[job_id]["status"] = "processing"
@@ -2751,6 +2925,7 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
                 spoken_text = chunk
                 if req.mode == "translate":
                     spoken_text = translate_chunk(client, chunk, req.target_lang, translate_headers, tone_key)
+                speaker_name = speaker_names[idx] if idx < len(speaker_names) else ""
 
                 analysis = analyze_chunk_for_reel(
                     client=client,
@@ -2761,6 +2936,7 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
                     num_scenes=1,
                     want_video=True,
                     enable_sfx=use_sfx,
+                    speaker_name=speaker_name,
                 )
 
                 prompt = (
@@ -2787,18 +2963,21 @@ def _run_draft_storyboard_job(job_id: str, draft_id: str, req: DraftStoryboardRe
                 caption_text = quoted_rom or quoted_src
 
                 spk = speakers[idx] if idx < len(speakers) else "A"
-                sc_voice = voice_b if spk == "B" else req.voice
-                emo, inten = heuristic_emotion(spoken_text)
-                pitch_st = SPEAKER_B_PITCH_ST if (spk == "B" and voice_b == req.voice) else 0.0
+                speaker_gender = analysis.get("speaker_gender", "unknown")
+                sc_voice = voice_for_gender(req.target_lang, speaker_gender, req.voice)
+                emo = analysis.get("emotion") or heuristic_emotion(spoken_text)[0]
+                inten = int(analysis.get("intensity") or heuristic_emotion(spoken_text)[1])
                 scenes.append({
                     "id": f"sc_{idx + 1}",
                     "text": spoken_text,
                     "caption": caption_text,
                     "voice": sc_voice,
                     "speaker": spk,
+                    "character": speaker_name,
+                    "character_gender": speaker_gender,
                     "emotion": emo,
                     "intensity": inten,
-                    "pitch_st": pitch_st,
+                    "pitch_st": 0.0,
                     "sfx_cue": analysis["sfx_cue"] if (0 < idx < len(chunks) - 1) else "none",
                     "visual_prompt": prompt,
                     "image_file": img_filename if image_ok else "",
@@ -2931,19 +3110,27 @@ def process_storyboard_job(
                     continue
                 spoken_clean = clean_for_tts(raw_text) or raw_text
                 voice_name = str(sc.get("voice", "Amit")).strip() or "Amit"
-                wav_bytes = synthesize_bodhan_tts(client, spoken_clean, voice_name, target_lang, headers)
+                sc_emo = str(sc.get("emotion") or "").strip().lower()
+                try:
+                    sc_int = max(1, min(3, int(sc.get("intensity") or 2)))
+                except (TypeError, ValueError):
+                    sc_int = 2
+                if sc_emo not in EMOTIONS:
+                    sc_emo, fallback_intensity = heuristic_emotion(spoken_clean)
+                    if not sc.get("intensity"):
+                        sc_int = fallback_intensity
+                wav_bytes = synthesize_bodhan_tts(
+                    client, spoken_clean, voice_name, target_lang, headers,
+                    emotion=sc_emo, tone_key=tone_key,
+                )
 
                 wav_path = os.path.join(OUTPUT_DIR, f"{job_id}_sb_{idx}.wav")
                 with open(wav_path, "wb") as f:
                     f.write(wav_bytes)
                 seg = AudioSegment.from_wav(wav_path)
                 os.remove(wav_path)
-                sc_emo = str(sc.get("emotion") or "").strip().lower()
-                sc_int = int(sc.get("intensity") or 2)
                 sc_pitch = float(sc.get("pitch_st") or 0.0)
                 sc_eq = str(sc.get("eq_filter") or "")
-                if not sc_emo:
-                    sc_emo, sc_int = heuristic_emotion(spoken_clean)
                 seg = level_voice(apply_prosody(seg, sc_emo, sc_int, extra_pitch_st=sc_pitch, eq_filter=sc_eq))
 
                 seg_ms = len(seg)
@@ -2977,7 +3164,9 @@ def process_storyboard_job(
                     sfx_seg = get_or_generate_sfx(cue)
                     if sfx_seg is not None:
                         sfx_events.append((chunk_end_ms + 80, cue))
-                        effective_pause_ms = max(base_pause_ms, min(1200, int(len(sfx_seg) * 0.7)))
+                        # Keep each effect inside the scene gap so it cannot cover
+                        # the next line of dialogue.
+                        effective_pause_ms = max(base_pause_ms, min(2600, len(sfx_seg) + 180))
 
                 target_dur_sec = sc.get("duration_sec")
                 if target_dur_sec:
@@ -3049,6 +3238,7 @@ def process_storyboard_job(
                 .fade_in(min(intro_ms, 1500))
                 .fade_out(min(outro_ms, 2500))
             )
+            bgm_looped = duck_music_under_narration(bgm_looped, full_narration, intro_ms)
             final_audio = bgm_looped.overlay(full_narration, position=intro_ms)
             del bgm, bgm_looped
         else:
@@ -3056,7 +3246,10 @@ def process_storyboard_job(
 
         # Apply timestamped inbuilt soundtracks & SFX cues
         if soundtrack_cues:
-            final_audio = apply_timestamped_soundtracks(final_audio, soundtrack_cues, total_ms)
+            final_audio = apply_timestamped_soundtracks(
+                final_audio, soundtrack_cues, total_ms,
+                narration=full_narration, voice_start_ms=intro_ms,
+            )
 
         for pos_ms, cue in sfx_events:
             sfx_seg = get_or_generate_sfx(cue)
@@ -3397,6 +3590,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
 
         lang_name = LANG_NAMES.get(req.target_lang, req.target_lang)
         voices = LANG_VOICES.get(req.target_lang, ["Amit", "Kavya"])
+        voice_gender_options = LANG_VOICE_GENDERS.get(req.target_lang, {})
         tone_key = req.reel_tone.lower().strip()
         if tone_key not in TONE_PRESETS:
             tone_key = "solo"
@@ -3420,8 +3614,8 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             f"- Exact number of scenes: {num_scenes}\n"
             f"- Total target duration: {total_dur} seconds (~{avg_dur}s per scene)\n"
             f"- Language: natural spoken {lang_name} ({lang_name} script)\n"
-            f"- Available narrator voices for {lang_name}: {json.dumps(voices)} "
-            f"(cast different voices for different characters/genders in the story!)\n"
+            f"- Available narrator voices for {lang_name}: {json.dumps(voices)}\n"
+            f"- Voice gender mapping: {json.dumps(voice_gender_options)}. Match every explicitly male/female character to a voice of that gender.\n"
             f"- Allowed emotions: {json.dumps(EMOTIONS)}\n"
             f"- Allowed SFX cues: {json.dumps(['none'] + sfx_list)}\n"
             f"- Visual style: {req.visual_style}, 2D Indian cartoon animatic\n\n"
@@ -3439,7 +3633,8 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             f'   - "caption": The spoken dialogue ONLY in casual Romanized/Hinglish English letters (no quotes, no action).\n'
             f'   - "duration_sec": Number (seconds for this scene, summing to ~{total_dur}).\n'
             f'   - "character": Short character name speaking in this scene (e.g. "Rahul", "Inspector", "Priya", "Narrator").\n'
-            f'   - "voice": One of {json.dumps(voices)} chosen to fit the character speaking in this scene.\n'
+            f'   - "character_gender": "male", "female", "nonbinary", or "unknown"; infer from the story brief and character, otherwise use "unknown".\n'
+            f'   - "voice": One of {json.dumps(voices)} matching character_gender whenever it is male or female.\n'
             f'   - "emotion": One of {json.dumps(EMOTIONS)}.\n'
             f'   - "intensity": Integer 1, 2, or 3.\n'
             f'   - "sfx_cue": One of {json.dumps(["none"] + sfx_list)} (use "none" on most scenes, only where a moment truly lands).\n'
@@ -3481,7 +3676,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
             JOBS[job_id]["total"] = len(raw_scenes)
             scenes = []
             script_lines = []
-            # Track distinct characters sharing the same base voice so every male character sounds unique
+            # Track distinct characters sharing a base voice for consistent timbre.
             voice_char_profile = {}
 
             for idx, item in enumerate(raw_scenes):
@@ -3495,7 +3690,12 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
 
                 sc_voice = str(item.get("voice", voices[0])).strip()
                 if sc_voice not in voices:
-                    sc_voice = voices[idx % len(voices)]
+                    sc_voice = voices[0]
+                sc_gender = str(item.get("character_gender", "unknown")).strip().lower()
+                if sc_gender not in ("male", "female", "nonbinary", "unknown"):
+                    sc_gender = "unknown"
+                if sc_gender in ("male", "female"):
+                    sc_voice = voice_for_gender(req.target_lang, sc_gender, sc_voice)
 
                 sc_emo = str(item.get("emotion", "neutral")).strip().lower()
                 if sc_emo not in EMOTIONS:
@@ -3543,7 +3743,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                 char_key = (sc_voice, char_name.lower())
                 if char_key not in voice_char_profile:
                     used_for_voice = sum(1 for (v, _) in voice_char_profile if v == sc_voice)
-                    voice_char_profile[char_key] = CHARACTER_VOICE_PROFILES[used_for_voice % len(CHARACTER_VOICE_PROFILES)]
+                    voice_char_profile[char_key] = character_voice_profile(sc_gender, used_for_voice)
                 prof_v = voice_char_profile[char_key]
 
                 scenes.append({
@@ -3553,6 +3753,7 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
                     "duration_sec": round(sc_dur, 1),
                     "voice": sc_voice,
                     "character": char_name,
+                    "character_gender": sc_gender,
                     "pitch_st": prof_v["pitch_st"],
                     "eq_filter": prof_v["eq"],
                     "emotion": sc_emo,
