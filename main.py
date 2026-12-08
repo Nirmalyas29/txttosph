@@ -93,6 +93,15 @@ def _get_hf_tokens() -> list[str]:
     )
 
 
+def _image_provider_order() -> list[str]:
+    """Return the failover order, honoring an optional Render preference."""
+    providers = ["cloudflare", "gemini", "huggingface"]
+    preferred = _clean_env("IMAGE_PROVIDER", default="auto").lower()
+    if preferred in providers:
+        return [preferred] + [name for name in providers if name != preferred]
+    return providers
+
+
 def _load_dotenv_files():
     """Loads any .env / .env.local file if present so Render Secret Files or local .env work automatically."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -671,15 +680,15 @@ def health_check():
     cf_ready = bool(cf_acc and cf_tokens)
     gemini_ready = bool(gemini_keys)
     hf_ready = bool(hf_tokens)
-    primary = (
-        "cloudflare" if cf_ready
-        else ("gemini" if gemini_ready else ("huggingface" if hf_ready else "unconfigured"))
-    )
+    ready = {"cloudflare": cf_ready, "gemini": gemini_ready, "huggingface": hf_ready}
+    provider_order = _image_provider_order()
+    primary = next((provider for provider in provider_order if ready[provider]), "unconfigured")
     return {
         "status": "ok",
         "service": "Indic Book-to-AudioStory & Animated Reel Backend",
         "passcode_configured": bool(TEAM_PASSCODE),
         "image_provider": primary,
+        "image_provider_order": provider_order,
         "cf_account_set": bool(cf_acc),
         "cf_token_set": bool(cf_tok),
         "gemini_key_set": gemini_ready,
@@ -1722,48 +1731,43 @@ def generate_huggingface_image(client: httpx.Client, prompt: str, output_path: s
 def generate_scene_image(client: httpx.Client, prompt: str, output_path: str, aspect_ratio: str = "9:16") -> str:
     """
     Try configured image providers in order, rotating through every key before moving on:
-    1. Cloudflare Workers AI (`CF_ACCOUNT_ID` + `CF_API_TOKEN`)
-    2. Google Gemini (`GEMINI_API_KEY`)
-    3. Hugging Face Inference (`HF_TOKEN`)
+    1. Preferred by IMAGE_PROVIDER, or Cloudflare by default
+    2. Remaining configured providers as automatic fallbacks
     """
     errors = []
     cf_acc, _ = _get_cf_credentials()
     cf_tokens = _get_cf_tokens()
     gemini_keys = _get_gemini_image_keys()
     hf_tokens = _get_hf_tokens()
-    # Tier 1: Cloudflare Workers AI (primary free-tier image engine)
-    if cf_acc and cf_tokens:
-        for index, token in enumerate(cf_tokens, start=1):
-            try:
-                if generate_cloudflare_image(client, prompt, output_path, aspect_ratio, token):
-                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                        return f"cloudflare-key-{index}"
-            except Exception as e:
-                errors.append(f"Cloudflare key {index}: {str(e)[:160]}")
-                print(f"[IMAGE_WATERFALL] Cloudflare key {index} failed for {os.path.basename(output_path)}: {str(e)[:160]}")
-
-    # Tier 2: Google Gemini Image API (skip immediately if quota/429 exhausted)
-    if gemini_keys:
-        for index, api_key in enumerate(gemini_keys, start=1):
-            try:
-                if generate_gemini_image(client, prompt, output_path, aspect_ratio, api_key):
-                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                        return f"gemini-key-{index}"
-            except Exception as e:
-                err_str = str(e)
-                errors.append(f"Gemini key {index}: {err_str[:160]}")
-                print(f"[IMAGE_WATERFALL] Gemini key {index} failed for {os.path.basename(output_path)}: {err_str[:160]}")
-
-    # Tier 3: Hugging Face Inference (optional if DNS/router reachable)
-    if hf_tokens:
-        for index, token in enumerate(hf_tokens, start=1):
-            try:
-                if generate_huggingface_image(client, prompt, output_path, aspect_ratio, token):
-                    if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
-                        return f"huggingface-key-{index}"
-            except Exception as e:
-                errors.append(f"HuggingFace key {index}: {str(e)[:140]}")
-                print(f"[IMAGE_WATERFALL] Hugging Face key {index} failed for {os.path.basename(output_path)}: {str(e)[:140]}")
+    for provider in _image_provider_order():
+        if provider == "cloudflare" and cf_acc and cf_tokens:
+            for index, token in enumerate(cf_tokens, start=1):
+                try:
+                    if generate_cloudflare_image(client, prompt, output_path, aspect_ratio, token):
+                        if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                            return f"cloudflare-key-{index}"
+                except Exception as e:
+                    errors.append(f"Cloudflare key {index}: {str(e)[:160]}")
+                    print(f"[IMAGE_WATERFALL] Cloudflare key {index} failed for {os.path.basename(output_path)}: {str(e)[:160]}")
+        elif provider == "gemini" and gemini_keys:
+            for index, api_key in enumerate(gemini_keys, start=1):
+                try:
+                    if generate_gemini_image(client, prompt, output_path, aspect_ratio, api_key):
+                        if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                            return f"gemini-key-{index}"
+                except Exception as e:
+                    err_str = str(e)
+                    errors.append(f"Gemini key {index}: {err_str[:160]}")
+                    print(f"[IMAGE_WATERFALL] Gemini key {index} failed for {os.path.basename(output_path)}: {err_str[:160]}")
+        elif provider == "huggingface" and hf_tokens:
+            for index, token in enumerate(hf_tokens, start=1):
+                try:
+                    if generate_huggingface_image(client, prompt, output_path, aspect_ratio, token):
+                        if os.path.exists(output_path) and os.path.getsize(output_path) > 2000:
+                            return f"huggingface-key-{index}"
+                except Exception as e:
+                    errors.append(f"HuggingFace key {index}: {str(e)[:140]}")
+                    print(f"[IMAGE_WATERFALL] Hugging Face key {index} failed for {os.path.basename(output_path)}: {str(e)[:140]}")
 
     if errors:
         raise RuntimeError("Image providers failed -> " + " | ".join(errors))
@@ -3576,6 +3580,56 @@ class AutoDraftScenesRequest(BaseModel):
     enable_sfx: bool = False
 
 
+_BRIEF_NUMBER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+}
+_BRIEF_NUMBER_PATTERN = r"(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen)"
+
+
+def _brief_number(token: str) -> float | None:
+    token = str(token or "").strip().lower()
+    if token in _BRIEF_NUMBER_WORDS:
+        return float(_BRIEF_NUMBER_WORDS[token])
+    try:
+        return float(token)
+    except (TypeError, ValueError):
+        return None
+
+
+def _explicit_scene_count_from_brief(brief: str) -> int | None:
+    patterns = (
+        rf"\b({_BRIEF_NUMBER_PATTERN})\s*[- ]?\s*(?:scenes?|shots?)\b",
+        rf"\b(?:number\s+of\s+scenes?|scene\s+count)\s*(?:(?:is|should\s+be|:|=)\s*)?({_BRIEF_NUMBER_PATTERN})\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, brief or "", flags=re.IGNORECASE)
+        if match:
+            value = _brief_number(match.group(1))
+            if value is not None:
+                return max(2, min(15, int(value)))
+    return None
+
+
+def _explicit_duration_from_brief(brief: str) -> int | None:
+    quantity = rf"({_BRIEF_NUMBER_PATTERN})\s*(seconds?|secs?|s|minutes?|mins?|m)\b"
+    patterns = (
+        rf"\b(?:reel|video|animation)\s+(?:duration|length|runtime)\s*(?:of|is|:|=|about)?\s*{quantity}",
+        rf"\b(?:duration|length|runtime)\s*(?:of|is|:|=|about)?\s*{quantity}",
+        rf"\b{quantity}\s+(?:long\s+)?(?:reel|video|animation)\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, brief or "", flags=re.IGNORECASE)
+        if match:
+            value = _brief_number(match.group(1))
+            unit = match.group(2).lower()
+            if value is not None:
+                seconds = value * 60 if unit.startswith("m") else value
+                return max(15, min(300, int(round(seconds))))
+    return None
+
+
 def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesRequest):
     try:
         scene_keys = _get_gemini_image_keys() or ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
@@ -3596,8 +3650,12 @@ def _run_auto_draft_scenes_job(job_id: str, draft_id: str, req: AutoDraftScenesR
 
         intro_sec = 0.8 if tone_key in ("comedy", "sales") else 1.6
         outro_sec = 1.5 if tone_key in ("comedy", "sales") else 2.5
-        requested_scenes = req.num_scenes
-        requested_duration = req.duration_sec
+        requested_scenes = req.num_scenes if req.num_scenes and req.num_scenes > 0 else None
+        requested_duration = req.duration_sec if req.duration_sec and req.duration_sec > 0 else None
+        if requested_scenes is None:
+            requested_scenes = _explicit_scene_count_from_brief(req.idea)
+        if requested_duration is None:
+            requested_duration = _explicit_duration_from_brief(req.idea)
         if requested_scenes is None and requested_duration is not None:
             available = max(10.0, float(requested_duration) - intro_sec - outro_sec)
             num_scenes = max(2, min(15, int(round(available / 5.0))))
